@@ -23,7 +23,8 @@ public struct NTFSVolumeInfo: Identifiable, Hashable, Sendable {
 
     public var usedFraction: Double {
         guard totalBytes > 0 else { return 0 }
-        return Double(usedBytes) / Double(totalBytes)
+        let ratio = Double(usedBytes) / Double(totalBytes)
+        return min(1.0, max(0.0, ratio))
     }
 
     public var statusLabel: String {
@@ -41,63 +42,123 @@ public enum FSKitExtensionState: Equatable, Sendable {
     case error(String)
 }
 
+/// 封装 DiskArbitration 会话与弱引用上下文，确保生命周期结束时安全注销回调且符合 Swift 6 并发安全
+private final class DiskArbitrationWatcher: @unchecked Sendable {
+    private let session: DASession
+    private let contextPtr: UnsafeMutableRawPointer
+    private let queue = DispatchQueue(label: "com.local.ntfskitpro.diskarbitration")
+
+    private final class WeakBox: @unchecked Sendable {
+        weak var monitor: DiskMonitor?
+        init(_ monitor: DiskMonitor) { self.monitor = monitor }
+    }
+
+    init?(monitor: DiskMonitor) {
+        guard let session = DASessionCreate(kCFAllocatorDefault) else { return nil }
+        self.session = session
+        let box = WeakBox(monitor)
+        let ptr = Unmanaged.passRetained(box).toOpaque()
+        self.contextPtr = ptr
+
+        let callback: DADiskAppearedCallback = { _, ctx in
+            guard let ctx else { return }
+            let box = Unmanaged<WeakBox>.fromOpaque(ctx).takeUnretainedValue()
+            Task { @MainActor in
+                box.monitor?.scheduleDebouncedScan()
+            }
+        }
+        let changedCallback: DADiskDescriptionChangedCallback = { _, _, ctx in
+            guard let ctx else { return }
+            let box = Unmanaged<WeakBox>.fromOpaque(ctx).takeUnretainedValue()
+            Task { @MainActor in
+                box.monitor?.scheduleDebouncedScan()
+            }
+        }
+
+        DARegisterDiskAppearedCallback(session, nil, callback, ptr)
+        DARegisterDiskDisappearedCallback(session, nil, callback, ptr)
+        DARegisterDiskDescriptionChangedCallback(session, nil, nil, changedCallback, ptr)
+        DASessionSetDispatchQueue(session, queue)
+    }
+
+    deinit {
+        DASessionSetDispatchQueue(session, nil)
+        Unmanaged<WeakBox>.fromOpaque(contextPtr).release()
+    }
+}
+
 @MainActor
 public final class DiskMonitor: ObservableObject {
     @Published public private(set) var volumes: [NTFSVolumeInfo] = []
     @Published public private(set) var extensionState: FSKitExtensionState = .checking
-    @Published public private(set) var fuseStatus: FuseTEnvironmentStatus = FuseTBackend.inspectEnvironment()
+    @Published public private(set) var fuseStatus: FuseTEnvironmentStatus = FuseTEnvironmentStatus(
+        hasFuseTLib: false,
+        ntfs3gPath: nil,
+        ntfs3gLinkedToFuseT: false,
+        fuseTAppInstalled: false
+    )
     @Published public var selectedTransport: FuseTTransport = .smb
     @Published public var isBusy: Bool = false
     @Published public var lastActionMessage: String?
 
-    private var daSession: DASession?
-    private let daQueue = DispatchQueue(label: "com.local.ntfskitproto.diskarbitration")
+    private var daWatcher: DiskArbitrationWatcher?
     private let extensionBundleSuffix = ".fskit"
+
+    private var scanTask: Task<Void, Never>?
+    private var debounceTask: Task<Void, Never>?
 
     /// 记录本次会话中通过 FUSE-T 挂载的 mountPath -> bsdName 映射
     private var mountedFuseTBSDMap: [String: String] = [:]
 
     public init() {
-        startMonitoring()
+        daWatcher = DiskArbitrationWatcher(monitor: self)
         refresh()
     }
 
+    deinit {
+        scanTask?.cancel()
+        debounceTask?.cancel()
+    }
+
     public func refresh() {
-        fuseStatus = FuseTBackend.inspectEnvironment()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let status = FuseTBackend.inspectEnvironment()
+            await MainActor.run {
+                self?.fuseStatus = status
+            }
+        }
         scanDisks()
         Task {
             await checkFSKitExtensionStatus()
         }
     }
 
-    private func startMonitoring() {
-        guard let session = DASessionCreate(kCFAllocatorDefault) else { return }
-        daSession = session
-        DASessionSetDispatchQueue(session, daQueue)
-
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        let callback: DADiskAppearedCallback = { _, ctx in
-            guard let ctx else { return }
-            let monitor = Unmanaged<DiskMonitor>.fromOpaque(ctx).takeUnretainedValue()
-            Task { @MainActor in
-                monitor.scanDisks()
-            }
+    /// 合并短时间内连续触发的插拔事件，避免多分区硬盘引发扫描风暴
+    fileprivate func scheduleDebouncedScan() {
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            self?.scanDisks()
         }
-        let changedCallback: DADiskDescriptionChangedCallback = { _, _, ctx in
-            guard let ctx else { return }
-            let monitor = Unmanaged<DiskMonitor>.fromOpaque(ctx).takeUnretainedValue()
-            Task { @MainActor in
-                monitor.scanDisks()
-            }
-        }
-
-        DARegisterDiskAppearedCallback(session, nil, callback, context)
-        DARegisterDiskDisappearedCallback(session, nil, callback, context)
-        DARegisterDiskDescriptionChangedCallback(session, nil, nil, changedCallback, context)
     }
 
-    /// 综合扫描：1) 活跃 FUSE-T 挂载 2) 系统已挂载的 NTFS 卷 3) diskutil 未挂载的外接 NTFS 分区
+    /// 在后台线程综合扫描外接 NTFS 卷，避免 diskutil/mount 阻塞主线程 UI
     public func scanDisks() {
+        let knownMap = mountedFuseTBSDMap
+        scanTask?.cancel()
+        scanTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let discovered = Self.performBackgroundScan(knownFuseTBSDMap: knownMap)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.volumes = discovered
+            }
+        }
+    }
+
+    private nonisolated static func performBackgroundScan(
+        knownFuseTBSDMap: [String: String]
+    ) -> [NTFSVolumeInfo] {
         let keys: [URLResourceKey] = [
             .volumeNameKey,
             .volumeTotalCapacityKey,
@@ -115,7 +176,7 @@ public final class DiskMonitor: ObservableObject {
         for mount in activeFuseMounts {
             let url = URL(fileURLWithPath: mount.mountPoint)
             let values = try? url.resourceValues(forKeys: Set(keys))
-            let knownBSD = mountedFuseTBSDMap[mount.mountPoint]
+            let knownBSD = knownFuseTBSDMap[mount.mountPoint]
             let id = knownBSD ?? mount.mountPoint
             seenMountPaths.insert(mount.mountPoint)
             if let knownBSD { seenBSDs.insert(knownBSD) }
@@ -136,7 +197,7 @@ public final class DiskMonitor: ObservableObject {
         }
 
         // 2. 检测 macOS 默认挂载（或 FSKit 挂载）的 NTFS 卷
-        let session = daSession ?? DASessionCreate(kCFAllocatorDefault)
+        let session = DASessionCreate(kCFAllocatorDefault)
         if let urls = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: keys,
             options: [.skipHiddenVolumes]
@@ -165,7 +226,7 @@ public final class DiskMonitor: ObservableObject {
                 }
 
                 let lowered = fsKind.lowercased()
-                guard lowered.contains("ntfs") || lowered.contains("ntfskitproto") else { continue }
+                guard lowered.contains("ntfs") || lowered.contains("ntfskitpro") else { continue }
 
                 let id = bsdName ?? url.path
                 seenMountPaths.insert(url.path)
@@ -208,7 +269,7 @@ public final class DiskMonitor: ObservableObject {
             )
         }
 
-        volumes = Array(byID.values).sorted {
+        return Array(byID.values).sorted {
             $0.volumeName.localizedStandardCompare($1.volumeName) == .orderedAscending
         }
     }
@@ -234,6 +295,7 @@ public final class DiskMonitor: ObservableObject {
 
     /// 通过 FUSE-T + ntfs-3g 将目标 NTFS 卷挂载为可读写模式
     public func mountReadWrite(_ volume: NTFSVolumeInfo) {
+        guard !isBusy else { return }
         guard let bsdName = volume.bsdName else {
             lastActionMessage = "未能获取「\(volume.volumeName)」的块设备名称（/dev/disk*），请刷新后重试。"
             return
@@ -244,7 +306,7 @@ public final class DiskMonitor: ObservableObject {
         let transport = selectedTransport
         let volName = volume.volumeName
 
-        Task.detached { [weak self] in
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let mountedURL = try FuseTBackend.mountReadWrite(
                     bsdName: bsdName,
@@ -273,13 +335,14 @@ public final class DiskMonitor: ObservableObject {
     }
 
     public func eject(_ volume: NTFSVolumeInfo) {
+        guard !isBusy else { return }
         guard let url = volume.mountPath else { return }
 
         if volume.isFuseTMount {
             isBusy = true
             let path = url.path
             let volName = volume.volumeName
-            Task.detached { [weak self] in
+            Task.detached(priority: .userInitiated) { [weak self] in
                 do {
                     try FuseTBackend.unmountFuseT(mountPoint: path)
                     await MainActor.run {
@@ -323,8 +386,9 @@ public final class DiskMonitor: ObservableObject {
         lastActionMessage = "已复制安装命令到剪贴板，粘贴到终端回车执行即可。"
     }
 
-    /// 将 Mac 本地文件写入到目标 NTFS 卷
+    /// 异步将 Mac 本地文件写入到目标 NTFS 卷，防止大文件拷贝阻塞主线程或误删源文件
     public func copyFileFromMacToVolume(_ volume: NTFSVolumeInfo) {
+        guard !isBusy else { return }
         guard let mountURL = volume.mountPath else { return }
         guard !volume.isReadOnly else {
             lastActionMessage = "「\(volume.volumeName)」当前为只读，请先点击「挂载为可读写」。"
@@ -339,21 +403,17 @@ public final class DiskMonitor: ObservableObject {
 
         guard panel.runModal() == .OK, let srcURL = panel.url else { return }
         let dstURL = mountURL.appendingPathComponent(srcURL.lastPathComponent)
-
-        do {
-            if FileManager.default.fileExists(atPath: dstURL.path) {
-                try FileManager.default.removeItem(at: dstURL)
-            }
-            try FileManager.default.copyItem(at: srcURL, to: dstURL)
-            lastActionMessage = "已写入 NTFS 硬盘：\(srcURL.lastPathComponent) -> \(volume.volumeName)"
-            scanDisks()
-        } catch {
-            lastActionMessage = "写入失败：\(error.localizedDescription)"
+        guard srcURL.standardizedFileURL != dstURL.standardizedFileURL else {
+            lastActionMessage = "源路径与目标路径相同，已跳过操作。"
+            return
         }
+
+        performAsyncCopy(from: srcURL, to: dstURL, actionLabel: "写入 NTFS 硬盘「\(volume.volumeName)」")
     }
 
-    /// 从 NTFS 卷选择文件复制到 Mac 指定目录
+    /// 异步从 NTFS 卷选择文件复制到 Mac 指定目录
     public func copyFileFromVolumeToMac(_ volume: NTFSVolumeInfo) {
+        guard !isBusy else { return }
         guard let mountURL = volume.mountPath else { return }
 
         let openPanel = NSOpenPanel()
@@ -373,15 +433,54 @@ public final class DiskMonitor: ObservableObject {
 
         guard savePanel.runModal() == .OK, let destDir = savePanel.url else { return }
         let dstURL = destDir.appendingPathComponent(srcURL.lastPathComponent)
-
-        do {
-            if FileManager.default.fileExists(atPath: dstURL.path) {
-                try FileManager.default.removeItem(at: dstURL)
-            }
-            try FileManager.default.copyItem(at: srcURL, to: dstURL)
-            lastActionMessage = "已复制到 Mac：\(dstURL.path)"
-        } catch {
-            lastActionMessage = "复制失败：\(error.localizedDescription)"
+        guard srcURL.standardizedFileURL != dstURL.standardizedFileURL else {
+            lastActionMessage = "源路径与目标路径相同，已跳过操作。"
+            return
         }
+
+        performAsyncCopy(from: srcURL, to: dstURL, actionLabel: "复制到 Mac")
+    }
+
+    private func performAsyncCopy(from srcURL: URL, to dstURL: URL, actionLabel: String) {
+        isBusy = true
+        let name = srcURL.lastPathComponent
+        lastActionMessage = "正在\(actionLabel)：\(name)…"
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let fm = FileManager.default
+                let finalDst = Self.nonConflictingDestination(for: dstURL, using: fm)
+                try fm.copyItem(at: srcURL, to: finalDst)
+                await MainActor.run {
+                    self?.isBusy = false
+                    self?.lastActionMessage = "已\(actionLabel)：\(finalDst.path)"
+                    self?.scanDisks()
+                }
+            } catch {
+                await MainActor.run {
+                    self?.isBusy = false
+                    self?.lastActionMessage = "\(actionLabel)失败：\(error.localizedDescription)"
+                    self?.scanDisks()
+                }
+            }
+        }
+    }
+
+    /// 若目标路径已存在同名文件，自动生成不冲突的新文件名，避免无提示覆盖或删除用户已有数据
+    private nonisolated static func nonConflictingDestination(for url: URL, using fm: FileManager) -> URL {
+        guard fm.fileExists(atPath: url.path) else { return url }
+        let dir = url.deletingLastPathComponent()
+        let ext = url.pathExtension
+        let stem = ext.isEmpty ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
+        for idx in 2...999 {
+            let candidateName = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            let candidate = dir.appendingPathComponent(candidateName)
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let fallbackName = ext.isEmpty ? "\(stem)_\(stamp)" : "\(stem)_\(stamp).\(ext)"
+        return dir.appendingPathComponent(fallbackName)
     }
 }

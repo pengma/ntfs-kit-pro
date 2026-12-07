@@ -63,6 +63,16 @@ struct NTFSBootSelfTest {
             // expected
         }
 
-        print("ALL 3 NTFSBootSector self-tests PASSED.")
+        // 4. Data 切片（非 0 起始索引）不应越界崩溃
+        let padded = Data(repeating: 0xAA, count: 16) + makeValidBootSector()
+        let slice = padded[16..<(16 + 512)]
+        let slicedSector = try NTFSBootSector.parse(slice)
+        precondition(slicedSector.oemID == "NTFS    ")
+
+        // 5. 极大 totalSectors 不应触发算术溢出崩溃
+        let hugeSector = try NTFSBootSector.parse(makeValidBootSector(totalSectors: UInt64.max))
+        precondition(hugeSector.totalBytes == UInt64.max)
+
+        print("ALL 5 NTFSBootSector self-tests PASSED.")
     }
 }

@@ -17,17 +17,18 @@ public struct NTFSBootSector: Sendable, Equatable {
         UInt64(bytesPerSector) * UInt64(sectorsPerCluster)
     }
 
+    /// 使用防溢出乘法计算总字节数，避免损坏的引导扇区触发算术溢出崩溃
     public var totalBytes: UInt64 {
-        totalSectors * UInt64(bytesPerSector)
+        let (product, overflow) = totalSectors.multipliedReportingOverflow(by: UInt64(bytesPerSector))
+        return overflow ? UInt64.max : product
     }
 
     /// 将 64 位 NTFS 卷序列号转换为确定性 UUID，供 FSKit 的 FSContainerIdentifier 使用
     public var deterministicUUID: UUID {
         var bytes = [UInt8](repeating: 0, count: 16)
-        // 固定命名空间前缀 "NTFS" + 版本标记
         bytes[0] = 0x4E; bytes[1] = 0x54; bytes[2] = 0x46; bytes[3] = 0x53
         bytes[4] = 0x00; bytes[5] = 0x01
-        bytes[6] = 0x40 // UUID v4 variant bit
+        bytes[6] = 0x40
         bytes[7] = 0x00
         var serial = volumeSerialNumber.bigEndian
         withUnsafeBytes(of: &serial) { raw in
@@ -49,6 +50,7 @@ public struct NTFSBootSector: Sendable, Equatable {
         case invalidBootSignature
         case invalidOEMID(String)
         case invalidGeometry(bytesPerSector: UInt16, sectorsPerCluster: UInt8)
+        case invalidTotalSectors
 
         public var errorDescription: String? {
             switch self {
@@ -60,6 +62,8 @@ public struct NTFSBootSector: Sendable, Equatable {
                 return "OEM ID 不匹配：'\(id)'，非 NTFS 分区"
             case .invalidGeometry(let bps, let spc):
                 return "无效的扇区/簇几何参数：bytesPerSector=\(bps), sectorsPerCluster=\(spc)"
+            case .invalidTotalSectors:
+                return "引导扇区总扇区数为 0，分区结构无效"
             }
         }
     }
@@ -69,19 +73,20 @@ public struct NTFSBootSector: Sendable, Equatable {
             throw ParseError.bufferTooShort(data.count)
         }
 
-        // 检查引导扇区末尾 0x55 0xAA 签名
-        guard data[510] == 0x55 && data[511] == 0xAA else {
+        // 拷贝为 0 起始索引的字节数组，防止 Data Slice（startIndex != 0）引发越界崩溃
+        let bytes = Array(data.prefix(minimumBootSectorSize))
+
+        guard bytes[510] == 0x55 && bytes[511] == 0xAA else {
             throw ParseError.invalidBootSignature
         }
 
-        let oemBytes = data.subdata(in: 3..<11)
-        let oemID = String(data: oemBytes, encoding: .ascii) ?? ""
+        let oemID = String(bytes: bytes[3..<11], encoding: .ascii) ?? ""
         guard oemID == expectedOEMID else {
             throw ParseError.invalidOEMID(oemID)
         }
 
-        let bytesPerSector = readUInt16LE(data, offset: 0x0B)
-        let sectorsPerCluster = data[0x0D]
+        let bytesPerSector = readUInt16LE(bytes, offset: 0x0B)
+        let sectorsPerCluster = bytes[0x0D]
         guard isPowerOfTwo(UInt64(bytesPerSector)),
               bytesPerSector >= 512,
               bytesPerSector <= 4096,
@@ -93,10 +98,14 @@ public struct NTFSBootSector: Sendable, Equatable {
             )
         }
 
-        let totalSectors = readUInt64LE(data, offset: 0x28)
-        let mftClusterNumber = readUInt64LE(data, offset: 0x30)
-        let mftMirrorClusterNumber = readUInt64LE(data, offset: 0x38)
-        let volumeSerialNumber = readUInt64LE(data, offset: 0x48)
+        let totalSectors = readUInt64LE(bytes, offset: 0x28)
+        guard totalSectors > 0 else {
+            throw ParseError.invalidTotalSectors
+        }
+
+        let mftClusterNumber = readUInt64LE(bytes, offset: 0x30)
+        let mftMirrorClusterNumber = readUInt64LE(bytes, offset: 0x38)
+        let volumeSerialNumber = readUInt64LE(bytes, offset: 0x48)
 
         return NTFSBootSector(
             oemID: oemID,
@@ -109,14 +118,14 @@ public struct NTFSBootSector: Sendable, Equatable {
         )
     }
 
-    private static func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
-        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    private static func readUInt16LE(_ bytes: [UInt8], offset: Int) -> UInt16 {
+        UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
     }
 
-    private static func readUInt64LE(_ data: Data, offset: Int) -> UInt64 {
+    private static func readUInt64LE(_ bytes: [UInt8], offset: Int) -> UInt64 {
         var value: UInt64 = 0
         for i in 0..<8 {
-            value |= UInt64(data[offset + i]) << (UInt64(i) * 8)
+            value |= UInt64(bytes[offset + i]) << (UInt64(i) * 8)
         }
         return value
     }

@@ -5,7 +5,7 @@ import os
 
 @available(macOS 15.4, *)
 final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @unchecked Sendable {
-    private let logger = Logger(subsystem: "com.local.ntfskitproto.fskit", category: "NTFSFileSystem")
+    private let logger = Logger(subsystem: "com.local.ntfskitpro.fskit", category: "NTFSFileSystem")
 
     func probeResource(
         resource: FSResource,
@@ -16,12 +16,12 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @unc
             return
         }
 
-        let readSize = max(Int(blockDevice.physicalBlockSize), NTFSBootSector.minimumBootSectorSize)
-        var rawBytes = Data(count: readSize)
+        let safeBlockSize = Self.clampedReadSize(for: blockDevice)
+        var rawBytes = Data(count: safeBlockSize)
 
         do {
             let actuallyRead = try rawBytes.withUnsafeMutableBytes { ptr in
-                try blockDevice.read(into: ptr, startingAt: 0, length: readSize)
+                try blockDevice.read(into: ptr, startingAt: 0, length: safeBlockSize)
             }
             guard actuallyRead >= NTFSBootSector.minimumBootSectorSize else {
                 replyHandler(.notRecognized, nil)
@@ -49,13 +49,20 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @unc
             return
         }
 
-        let readSize = max(Int(blockDevice.physicalBlockSize), NTFSBootSector.minimumBootSectorSize)
-        var rawBytes = Data(count: readSize)
+        let safeBlockSize = Self.clampedReadSize(for: blockDevice)
+        var rawBytes = Data(count: safeBlockSize)
 
         do {
-            _ = try rawBytes.withUnsafeMutableBytes { ptr in
-                try blockDevice.read(into: ptr, startingAt: 0, length: readSize)
+            let actuallyRead = try rawBytes.withUnsafeMutableBytes { ptr in
+                try blockDevice.read(into: ptr, startingAt: 0, length: safeBlockSize)
             }
+            guard actuallyRead >= NTFSBootSector.minimumBootSectorSize else {
+                let err = POSIXError(.EIO)
+                containerStatus = .blocked(status: err)
+                replyHandler(nil, err)
+                return
+            }
+
             let bootSector = try NTFSBootSector.parse(rawBytes)
             let volumeID = FSVolume.Identifier(uuid: bootSector.deterministicUUID)
             let volumeName = FSFileName(string: "NTFS_\(blockDevice.bsdName)")
@@ -88,5 +95,13 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @unc
 
     func didFinishLoading() {
         logger.info("NTFSKitFS 扩展已加载")
+    }
+
+    private static func clampedReadSize(for blockDevice: FSBlockDeviceResource) -> Int {
+        let reported = blockDevice.physicalBlockSize
+        guard reported >= UInt64(NTFSBootSector.minimumBootSectorSize), reported <= 65_536 else {
+            return 4096
+        }
+        return Int(reported)
     }
 }
