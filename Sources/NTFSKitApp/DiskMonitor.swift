@@ -28,9 +28,11 @@ public struct NTFSVolumeInfo: Identifiable, Hashable, Sendable {
     }
 
     public var statusLabel: String {
-        if !isMounted { return "未挂载" }
-        if isFuseTMount { return "可读写（FUSE-T）" }
-        return isReadOnly ? "只读（系统默认）" : "可读写"
+        if !isMounted { return AppL10n.t(zh: "未挂载", en: "Unmounted") }
+        if isFuseTMount { return AppL10n.t(zh: "可读写（FUSE-T）", en: "Read/Write (FUSE-T)") }
+        return isReadOnly
+            ? AppL10n.t(zh: "只读（系统默认）", en: "Read-Only (macOS)")
+            : AppL10n.t(zh: "可读写", en: "Read/Write")
     }
 }
 
@@ -98,21 +100,33 @@ public final class DiskMonitor: ObservableObject {
         fuseTAppInstalled: false
     )
     @Published public var selectedTransport: FuseTTransport = .smb
+    @Published public var appLanguage: AppLanguage = AppL10n.currentLanguage {
+        didSet {
+            guard oldValue != appLanguage else { return }
+            AppL10n.currentLanguage = appLanguage
+            lastActionMessage = nil
+            lastReportedScanError = nil
+            refresh(userInitiated: false)
+        }
+    }
     @Published public var isBusy: Bool = false
+    @Published public var isSettingsPresented: Bool = false
     @Published public var lastActionMessage: String?
+    @Published public var activeErrorAlert: AppErrorAlert?
 
     private var daWatcher: DiskArbitrationWatcher?
     private let extensionBundleSuffix = ".fskit"
 
     private var scanTask: Task<Void, Never>?
     private var debounceTask: Task<Void, Never>?
+    private var lastReportedScanError: String?
 
     /// 记录本次会话中通过 FUSE-T 挂载的 mountPath -> bsdName 映射
     private var mountedFuseTBSDMap: [String: String] = [:]
 
     public init() {
         daWatcher = DiskArbitrationWatcher(monitor: self)
-        refresh()
+        refresh(userInitiated: false)
     }
 
     deinit {
@@ -120,14 +134,43 @@ public final class DiskMonitor: ObservableObject {
         debounceTask?.cancel()
     }
 
-    public func refresh() {
+    /// 统一错误弹窗入口：主窗口可见时使用 SwiftUI Alert，仅菜单栏模式下自动弹出原生 NSAlert，确保用户绝不遗漏任何错误
+    public func presentError(title: String, message: String, suggestion: String? = nil) {
+        let resolvedSuggestion = suggestion ?? FuseTBackend.recoverySuggestion(for: message)
+        lastActionMessage = "\(title)：\(message)"
+
+        let hasVisibleWindow = NSApp.windows.contains { win in
+            win.isVisible && win.canBecomeKey && !(win is NSPanel)
+        }
+        if hasVisibleWindow {
+            activeErrorAlert = AppErrorAlert(
+                title: title,
+                message: message,
+                suggestion: resolvedSuggestion
+            )
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = title
+            if let resolvedSuggestion, !resolvedSuggestion.isEmpty {
+                alert.informativeText = "\(message)\n\n\(resolvedSuggestion)"
+            } else {
+                alert.informativeText = message
+            }
+            alert.addButton(withTitle: AppL10n.t(zh: "确定", en: "OK"))
+            alert.runModal()
+        }
+    }
+
+    public func refresh(userInitiated: Bool = true) {
         Task.detached(priority: .userInitiated) { [weak self] in
             let status = FuseTBackend.inspectEnvironment()
             await MainActor.run {
                 self?.fuseStatus = status
             }
         }
-        scanDisks()
+        scanDisks(userInitiated: userInitiated)
         Task {
             await checkFSKitExtensionStatus()
         }
@@ -139,26 +182,44 @@ public final class DiskMonitor: ObservableObject {
         debounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled else { return }
-            self?.scanDisks()
+            self?.scanDisks(userInitiated: false)
         }
     }
 
-    /// 在后台线程综合扫描外接 NTFS 卷，避免 diskutil/mount 阻塞主线程 UI
-    public func scanDisks() {
+    /// 在后台线程综合扫描外接 NTFS 卷，捕获所有磁盘读取错误并弹窗提示
+    public func scanDisks(userInitiated: Bool = false) {
         let knownMap = mountedFuseTBSDMap
         scanTask?.cancel()
         scanTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let discovered = Self.performBackgroundScan(knownFuseTBSDMap: knownMap)
+            let outcome = Self.performBackgroundScan(knownFuseTBSDMap: knownMap)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                self?.volumes = discovered
+                guard let self else { return }
+                self.volumes = outcome.volumes
+                if let firstError = outcome.errors.first {
+                    let combined = outcome.errors.joined(separator: "\n")
+                    if userInitiated || self.lastReportedScanError != combined {
+                        self.lastReportedScanError = combined
+                        self.presentError(
+                            title: AppL10n.t(zh: "读取硬盘时发生错误", en: "Drive Read Error"),
+                            message: firstError
+                        )
+                    }
+                } else {
+                    self.lastReportedScanError = nil
+                }
             }
         }
     }
 
+    private struct ScanOutcome: Sendable {
+        let volumes: [NTFSVolumeInfo]
+        let errors: [String]
+    }
+
     private nonisolated static func performBackgroundScan(
         knownFuseTBSDMap: [String: String]
-    ) -> [NTFSVolumeInfo] {
+    ) -> ScanOutcome {
         let keys: [URLResourceKey] = [
             .volumeNameKey,
             .volumeTotalCapacityKey,
@@ -170,35 +231,53 @@ public final class DiskMonitor: ObservableObject {
         var byID: [String: NTFSVolumeInfo] = [:]
         var seenMountPaths = Set<String>()
         var seenBSDs = Set<String>()
+        var errors: [String] = []
+        let fm = FileManager.default
 
         // 1. 检测 FUSE-T 挂载的读写 NTFS 卷
-        let activeFuseMounts = FuseTBackend.detectActiveFuseTMounts()
-        for mount in activeFuseMounts {
-            let url = URL(fileURLWithPath: mount.mountPoint)
-            let values = try? url.resourceValues(forKeys: Set(keys))
-            let knownBSD = knownFuseTBSDMap[mount.mountPoint]
-            let id = knownBSD ?? mount.mountPoint
-            seenMountPaths.insert(mount.mountPoint)
-            if let knownBSD { seenBSDs.insert(knownBSD) }
+        do {
+            let activeFuseMounts = try FuseTBackend.detectActiveFuseTMounts()
+            for mount in activeFuseMounts {
+                let url = URL(fileURLWithPath: mount.mountPoint)
+                var values: URLResourceValues?
+                do {
+                    values = try url.resourceValues(forKeys: Set(keys))
+                    _ = try fm.contentsOfDirectory(atPath: mount.mountPoint)
+                } catch {
+                    errors.append(
+                        AppL10n.t(
+                            zh: "无法读取已挂载的卷「\(mount.volumeName)」(\(mount.mountPoint))：\(error.localizedDescription)",
+                            en: "Unable to read mounted volume \"\(mount.volumeName)\" (\(mount.mountPoint)): \(error.localizedDescription)"
+                        )
+                    )
+                }
 
-            byID[id] = NTFSVolumeInfo(
-                id: id,
-                bsdName: knownBSD,
-                volumeName: values?.volumeName ?? mount.volumeName,
-                mountPath: url,
-                filesystemType: mount.backendType,
-                isReadOnly: false,
-                isMounted: true,
-                isFuseTMount: true,
-                totalBytes: Int64(values?.volumeTotalCapacity ?? 0),
-                freeBytes: Int64(values?.volumeAvailableCapacity ?? 0),
-                busProtocol: "FUSE-T 用户态"
-            )
+                let knownBSD = knownFuseTBSDMap[mount.mountPoint]
+                let id = knownBSD ?? mount.mountPoint
+                seenMountPaths.insert(mount.mountPoint)
+                if let knownBSD { seenBSDs.insert(knownBSD) }
+
+                byID[id] = NTFSVolumeInfo(
+                    id: id,
+                    bsdName: knownBSD,
+                    volumeName: values?.volumeName ?? mount.volumeName,
+                    mountPath: url,
+                    filesystemType: mount.backendType,
+                    isReadOnly: false,
+                    isMounted: true,
+                    isFuseTMount: true,
+                    totalBytes: Int64(values?.volumeTotalCapacity ?? 0),
+                    freeBytes: Int64(values?.volumeAvailableCapacity ?? 0),
+                    busProtocol: AppL10n.t(zh: "FUSE-T 用户态", en: "FUSE-T User-Space")
+                )
+            }
+        } catch {
+            errors.append(error.localizedDescription)
         }
 
         // 2. 检测 macOS 默认挂载（或 FSKit 挂载）的 NTFS 卷
         let session = DASessionCreate(kCFAllocatorDefault)
-        if let urls = FileManager.default.mountedVolumeURLs(
+        if let urls = fm.mountedVolumeURLs(
             includingResourceValuesForKeys: keys,
             options: [.skipHiddenVolumes]
         ) {
@@ -208,7 +287,7 @@ public final class DiskMonitor: ObservableObject {
 
                 var bsdName: String?
                 var fsKind = values.volumeLocalizedFormatDescription ?? ""
-                var bus = "外部存储"
+                var bus = AppL10n.t(zh: "外部存储", en: "External")
 
                 if let session,
                    let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) {
@@ -227,6 +306,17 @@ public final class DiskMonitor: ObservableObject {
 
                 let lowered = fsKind.lowercased()
                 guard lowered.contains("ntfs") || lowered.contains("ntfskitpro") else { continue }
+
+                do {
+                    _ = try fm.contentsOfDirectory(atPath: url.path)
+                } catch {
+                    errors.append(
+                        AppL10n.t(
+                            zh: "读取 NTFS 卷「\(values.volumeName ?? url.lastPathComponent)」目录失败：\(error.localizedDescription)",
+                            en: "Failed to read directory of NTFS volume \"\(values.volumeName ?? url.lastPathComponent)\": \(error.localizedDescription)"
+                        )
+                    )
+                }
 
                 let id = bsdName ?? url.path
                 seenMountPaths.insert(url.path)
@@ -249,29 +339,34 @@ public final class DiskMonitor: ObservableObject {
         }
 
         // 3. 检测 diskutil 发现但尚未挂载的外接 NTFS 分区
-        let diskutilParts = FuseTBackend.discoverNTFSPartitions()
-        for part in diskutilParts {
-            if seenBSDs.contains(part.bsdName) { continue }
-            if let mp = part.mountPoint, seenMountPaths.contains(mp) { continue }
+        do {
+            let diskutilParts = try FuseTBackend.discoverNTFSPartitions()
+            for part in diskutilParts {
+                if seenBSDs.contains(part.bsdName) { continue }
+                if let mp = part.mountPoint, seenMountPaths.contains(mp) { continue }
 
-            byID[part.bsdName] = NTFSVolumeInfo(
-                id: part.bsdName,
-                bsdName: part.bsdName,
-                volumeName: part.volumeName,
-                mountPath: part.mountPoint.map { URL(fileURLWithPath: $0) },
-                filesystemType: "NTFS",
-                isReadOnly: true,
-                isMounted: part.mountPoint != nil,
-                isFuseTMount: false,
-                totalBytes: part.sizeBytes,
-                freeBytes: 0,
-                busProtocol: "外部存储"
-            )
+                byID[part.bsdName] = NTFSVolumeInfo(
+                    id: part.bsdName,
+                    bsdName: part.bsdName,
+                    volumeName: part.volumeName,
+                    mountPath: part.mountPoint.map { URL(fileURLWithPath: $0) },
+                    filesystemType: "NTFS",
+                    isReadOnly: true,
+                    isMounted: part.mountPoint != nil,
+                    isFuseTMount: false,
+                    totalBytes: part.sizeBytes,
+                    freeBytes: 0,
+                    busProtocol: AppL10n.t(zh: "外部存储", en: "External")
+                )
+            }
+        } catch {
+            errors.append(error.localizedDescription)
         }
 
-        return Array(byID.values).sorted {
+        let sorted = Array(byID.values).sorted {
             $0.volumeName.localizedStandardCompare($1.volumeName) == .orderedAscending
         }
+        return ScanOutcome(volumes: sorted, errors: errors)
     }
 
     public func checkFSKitExtensionStatus() async {
@@ -289,7 +384,7 @@ public final class DiskMonitor: ObservableObject {
                 extensionState = .error(error.localizedDescription)
             }
         } else {
-            extensionState = .error("需要 macOS 15.4 或更高版本")
+            extensionState = .error(AppL10n.t(zh: "需要 macOS 15.4 或更高版本", en: "Requires macOS 15.4 or later"))
         }
     }
 
@@ -297,12 +392,21 @@ public final class DiskMonitor: ObservableObject {
     public func mountReadWrite(_ volume: NTFSVolumeInfo) {
         guard !isBusy else { return }
         guard let bsdName = volume.bsdName else {
-            lastActionMessage = "未能获取「\(volume.volumeName)」的块设备名称（/dev/disk*），请刷新后重试。"
+            presentError(
+                title: AppL10n.t(zh: "无法挂载硬盘", en: "Cannot Mount Drive"),
+                message: AppL10n.t(
+                    zh: "未能获取「\(volume.volumeName)」的块设备名称（/dev/disk*），请刷新后重试。",
+                    en: "Could not determine the block device name (/dev/disk*) for \"\(volume.volumeName)\". Please refresh and try again."
+                )
+            )
             return
         }
 
         isBusy = true
-        lastActionMessage = "正在通过 FUSE-T (\(selectedTransport.rawValue)) 挂载「\(volume.volumeName)」为可读写…"
+        lastActionMessage = AppL10n.t(
+            zh: "正在通过 FUSE-T (\(selectedTransport.rawValue)) 挂载「\(volume.volumeName)」为可读写…",
+            en: "Mounting \"\(volume.volumeName)\" read/write via FUSE-T (\(selectedTransport.rawValue))…"
+        )
         let transport = selectedTransport
         let volName = volume.volumeName
 
@@ -316,14 +420,25 @@ public final class DiskMonitor: ObservableObject {
                 await MainActor.run {
                     self?.mountedFuseTBSDMap[mountedURL.path] = bsdName
                     self?.isBusy = false
-                    self?.lastActionMessage = "「\(volName)」已挂载为可读写：\(mountedURL.path)"
-                    self?.scanDisks()
+                    self?.lastActionMessage = AppL10n.t(
+                        zh: "「\(volName)」已挂载为可读写：\(mountedURL.path)",
+                        en: "\"\(volName)\" mounted read/write at \(mountedURL.path)"
+                    )
+                    self?.scanDisks(userInitiated: false)
+                }
+            } catch FuseTError.userCanceled {
+                await MainActor.run {
+                    self?.isBusy = false
+                    self?.lastActionMessage = FuseTError.userCanceled.localizedDescription
                 }
             } catch {
                 await MainActor.run {
                     self?.isBusy = false
-                    self?.lastActionMessage = "读写挂载失败：\(error.localizedDescription)"
-                    self?.scanDisks()
+                    self?.presentError(
+                        title: AppL10n.t(zh: "读写挂载失败", en: "Read/Write Mount Failed"),
+                        message: error.localizedDescription
+                    )
+                    self?.scanDisks(userInitiated: false)
                 }
             }
         }
@@ -331,7 +446,15 @@ public final class DiskMonitor: ObservableObject {
 
     public func openInFinder(_ volume: NTFSVolumeInfo) {
         guard let url = volume.mountPath else { return }
-        NSWorkspace.shared.open(url)
+        if !NSWorkspace.shared.open(url) {
+            presentError(
+                title: AppL10n.t(zh: "无法在访达中打开", en: "Failed to Open in Finder"),
+                message: AppL10n.t(
+                    zh: "无法打开路径 \(url.path)，硬盘可能已断开连接或无访问权限。",
+                    en: "Unable to open \(url.path). The drive may have been disconnected or access is denied."
+                )
+            )
+        }
     }
 
     public func eject(_ volume: NTFSVolumeInfo) {
@@ -342,20 +465,35 @@ public final class DiskMonitor: ObservableObject {
             isBusy = true
             let path = url.path
             let volName = volume.volumeName
+            lastActionMessage = AppL10n.t(
+                zh: "正在同步缓存并安全卸载「\(volName)」…",
+                en: "Flushing caches and safely unmounting \"\(volName)\"…"
+            )
             Task.detached(priority: .userInitiated) { [weak self] in
                 do {
                     try FuseTBackend.unmountFuseT(mountPoint: path)
                     await MainActor.run {
                         self?.mountedFuseTBSDMap.removeValue(forKey: path)
                         self?.isBusy = false
-                        self?.lastActionMessage = "已安全卸载 FUSE-T 卷：\(volName)"
-                        self?.scanDisks()
+                        self?.lastActionMessage = AppL10n.t(
+                            zh: "已安全卸载 FUSE-T 卷：\(volName)",
+                            en: "Safely unmounted FUSE-T volume: \(volName)"
+                        )
+                        self?.scanDisks(userInitiated: false)
+                    }
+                } catch FuseTError.userCanceled {
+                    await MainActor.run {
+                        self?.isBusy = false
+                        self?.lastActionMessage = FuseTError.userCanceled.localizedDescription
                     }
                 } catch {
                     await MainActor.run {
                         self?.isBusy = false
-                        self?.lastActionMessage = "卸载失败：\(error.localizedDescription)"
-                        self?.scanDisks()
+                        self?.presentError(
+                            title: AppL10n.t(zh: "安全卸载失败", en: "Safe Unmount Failed"),
+                            message: error.localizedDescription
+                        )
+                        self?.scanDisks(userInitiated: false)
                     }
                 }
             }
@@ -364,10 +502,16 @@ public final class DiskMonitor: ObservableObject {
 
         do {
             try NSWorkspace.shared.unmountAndEjectDevice(at: url)
-            lastActionMessage = "已安全推出 \(volume.volumeName)"
-            scanDisks()
+            lastActionMessage = AppL10n.t(
+                zh: "已安全推出 \(volume.volumeName)",
+                en: "Safely ejected \(volume.volumeName)"
+            )
+            scanDisks(userInitiated: false)
         } catch {
-            lastActionMessage = "推出失败：\(error.localizedDescription)"
+            presentError(
+                title: AppL10n.t(zh: "推出硬盘失败", en: "Eject Failed"),
+                message: error.localizedDescription
+            )
         }
     }
 
@@ -383,7 +527,10 @@ public final class DiskMonitor: ObservableObject {
         let cmd = "bash \"\(scriptPath)\""
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
-        lastActionMessage = "已复制安装命令到剪贴板，粘贴到终端回车执行即可。"
+        lastActionMessage = AppL10n.t(
+            zh: "已复制安装命令到剪贴板，粘贴到终端回车执行即可。",
+            en: "Setup command copied to clipboard. Paste it into Terminal and press Return."
+        )
     }
 
     /// 异步将 Mac 本地文件写入到目标 NTFS 卷，防止大文件拷贝阻塞主线程或误删源文件
@@ -391,12 +538,21 @@ public final class DiskMonitor: ObservableObject {
         guard !isBusy else { return }
         guard let mountURL = volume.mountPath else { return }
         guard !volume.isReadOnly else {
-            lastActionMessage = "「\(volume.volumeName)」当前为只读，请先点击「挂载为可读写」。"
+            presentError(
+                title: AppL10n.t(zh: "硬盘当前为只读", en: "Drive Is Read-Only"),
+                message: AppL10n.t(
+                    zh: "「\(volume.volumeName)」当前为只读模式，请先点击「挂载为可读写」后再写入文件。",
+                    en: "\"\(volume.volumeName)\" is currently read-only. Click \"Mount Read/Write\" before writing files."
+                )
+            )
             return
         }
 
         let panel = NSOpenPanel()
-        panel.title = "选择要写入到「\(volume.volumeName)」的文件或文件夹"
+        panel.title = AppL10n.t(
+            zh: "选择要写入到「\(volume.volumeName)」的文件或文件夹",
+            en: "Choose a File or Folder to Write to \"\(volume.volumeName)\""
+        )
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -404,11 +560,19 @@ public final class DiskMonitor: ObservableObject {
         guard panel.runModal() == .OK, let srcURL = panel.url else { return }
         let dstURL = mountURL.appendingPathComponent(srcURL.lastPathComponent)
         guard srcURL.standardizedFileURL != dstURL.standardizedFileURL else {
-            lastActionMessage = "源路径与目标路径相同，已跳过操作。"
+            presentError(
+                title: AppL10n.t(zh: "无法写入文件", en: "Cannot Write File"),
+                message: AppL10n.t(zh: "源路径与目标路径相同，已跳过操作。", en: "Source and destination paths are identical. Operation skipped.")
+            )
             return
         }
 
-        performAsyncCopy(from: srcURL, to: dstURL, actionLabel: "写入 NTFS 硬盘「\(volume.volumeName)」")
+        performAsyncCopy(
+            from: srcURL,
+            to: dstURL,
+            actionLabel: AppL10n.t(zh: "写入 NTFS 硬盘「\(volume.volumeName)」", en: "Write to \"\(volume.volumeName)\""),
+            errorTitle: AppL10n.t(zh: "写入硬盘失败", en: "Write Error")
+        )
     }
 
     /// 异步从 NTFS 卷选择文件复制到 Mac 指定目录
@@ -417,7 +581,10 @@ public final class DiskMonitor: ObservableObject {
         guard let mountURL = volume.mountPath else { return }
 
         let openPanel = NSOpenPanel()
-        openPanel.title = "选择要从「\(volume.volumeName)」复制到 Mac 的文件"
+        openPanel.title = AppL10n.t(
+            zh: "选择要从「\(volume.volumeName)」复制到 Mac 的文件",
+            en: "Choose a File or Folder from \"\(volume.volumeName)\" to Copy to Mac"
+        )
         openPanel.directoryURL = mountURL
         openPanel.canChooseFiles = true
         openPanel.canChooseDirectories = true
@@ -426,7 +593,7 @@ public final class DiskMonitor: ObservableObject {
         guard openPanel.runModal() == .OK, let srcURL = openPanel.url else { return }
 
         let savePanel = NSOpenPanel()
-        savePanel.title = "选择 Mac 上的保存目录"
+        savePanel.title = AppL10n.t(zh: "选择 Mac 上的保存目录", en: "Choose Destination Folder on Mac")
         savePanel.canChooseFiles = false
         savePanel.canChooseDirectories = true
         savePanel.allowsMultipleSelection = false
@@ -434,35 +601,197 @@ public final class DiskMonitor: ObservableObject {
         guard savePanel.runModal() == .OK, let destDir = savePanel.url else { return }
         let dstURL = destDir.appendingPathComponent(srcURL.lastPathComponent)
         guard srcURL.standardizedFileURL != dstURL.standardizedFileURL else {
-            lastActionMessage = "源路径与目标路径相同，已跳过操作。"
+            presentError(
+                title: AppL10n.t(zh: "无法复制文件", en: "Cannot Copy File"),
+                message: AppL10n.t(zh: "源路径与目标路径相同，已跳过操作。", en: "Source and destination paths are identical. Operation skipped.")
+            )
             return
         }
 
-        performAsyncCopy(from: srcURL, to: dstURL, actionLabel: "复制到 Mac")
+        performAsyncCopy(
+            from: srcURL,
+            to: dstURL,
+            actionLabel: AppL10n.t(zh: "复制到 Mac", en: "Copy to Mac"),
+            errorTitle: AppL10n.t(zh: "读取或复制文件失败", en: "Read / Copy Error")
+        )
     }
 
-    private func performAsyncCopy(from srcURL: URL, to dstURL: URL, actionLabel: String) {
+    private func performAsyncCopy(from srcURL: URL, to dstURL: URL, actionLabel: String, errorTitle: String) {
+        let stdSrc = srcURL.standardizedFileURL.path
+        let stdDst = dstURL.standardizedFileURL.path
+        if stdDst == stdSrc || stdDst.hasPrefix(stdSrc + "/") {
+            presentError(
+                title: errorTitle,
+                message: AppL10n.t(
+                    zh: "目标路径不能位于源目录内部，已跳过操作。",
+                    en: "Destination path cannot be inside the source directory. Operation skipped."
+                )
+            )
+            return
+        }
+
         isBusy = true
         let name = srcURL.lastPathComponent
-        lastActionMessage = "正在\(actionLabel)：\(name)…"
+        lastActionMessage = AppL10n.t(
+            zh: "正在\(actionLabel)：\(name)…",
+            en: "\(actionLabel): \(name)…"
+        )
 
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let fm = FileManager.default
+                let destDir = dstURL.deletingLastPathComponent()
+
+                // 0. 校验源文件可读性与目标目录可写性
+                guard fm.isReadableFile(atPath: srcURL.path) else {
+                    throw NSError(
+                        domain: "NTFSKitPro.Copy",
+                        code: 13,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: AppL10n.t(
+                                zh: "无法读取源文件「\(srcURL.lastPathComponent)」，请检查权限或硬盘连接。",
+                                en: "Cannot read source item \"\(srcURL.lastPathComponent)\". Check permissions or drive connection."
+                            )
+                        ]
+                    )
+                }
+                guard fm.isWritableFile(atPath: destDir.path) else {
+                    throw NSError(
+                        domain: "NTFSKitPro.Copy",
+                        code: 13,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: AppL10n.t(
+                                zh: "目标目录「\(destDir.path)」不可写，请确认硬盘已挂载为可读写。",
+                                en: "Destination directory \"\(destDir.path)\" is not writable. Make sure the drive is mounted read/write."
+                            )
+                        ]
+                    )
+                }
+
+                // 1. 写入前检查目标卷剩余空间（预留 64 MB 供 NTFS MFT/日志元数据，避免写满导致文件系统异常）
+                let requiredBytes = Self.calculateItemSize(at: srcURL, using: fm)
+                let safetyMargin: Int64 = 64 * 1024 * 1024
+                if let avail = Self.availableVolumeCapacity(at: destDir),
+                   requiredBytes > 0,
+                   avail < requiredBytes + safetyMargin {
+                    let needStr = ByteCountFormatter.string(fromByteCount: requiredBytes + safetyMargin, countStyle: .file)
+                    let availStr = ByteCountFormatter.string(fromByteCount: avail, countStyle: .file)
+                    throw NSError(
+                        domain: "NTFSKitPro.Copy",
+                        code: 28,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: AppL10n.t(
+                                zh: "目标磁盘空间不足（需要至少 \(needStr)，当前可用 \(availStr)），已安全中止写入。",
+                                en: "Insufficient space on destination volume (requires at least \(needStr), available \(availStr)). Write aborted safely."
+                            )
+                        ]
+                    )
+                }
+
                 let finalDst = Self.nonConflictingDestination(for: dstURL, using: fm)
-                try fm.copyItem(at: srcURL, to: finalDst)
+
+                // 2. 原子化暂存写入：先写入同卷临时文件/目录，fsync/sync 落盘并校验大小后再重命名，
+                //    若中途中断或出错仅清理临时项，绝不在目标位置留下半截损坏文件。
+                let tempURL = destDir.appendingPathComponent(".ntfskit_tmp_\(UUID().uuidString)")
+                do {
+                    try fm.copyItem(at: srcURL, to: tempURL)
+                    Self.flushCopiedItemToDisk(at: tempURL)
+
+                    // 对普通文件做落盘后大小一致性校验，防止异常断连导致静默截断
+                    let srcVals = try? srcURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                    if srcVals?.isRegularFile == true && srcVals?.isSymbolicLink != true,
+                       let expectedSize = srcVals?.fileSize {
+                        let dstVals = try? tempURL.resourceValues(forKeys: [.fileSizeKey])
+                        if let actualSize = dstVals?.fileSize, actualSize != expectedSize {
+                            throw NSError(
+                                domain: "NTFSKitPro.Copy",
+                                code: 5,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey: AppL10n.t(
+                                        zh: "文件写入完整性校验失败（源文件 \(expectedSize) 字节，写入后 \(actualSize) 字节），已自动清理临时文件。",
+                                        en: "Write integrity verification failed (source \(expectedSize) bytes, written \(actualSize) bytes). Temporary file was cleaned up."
+                                    )
+                                ]
+                            )
+                        }
+                    }
+
+                    try fm.moveItem(at: tempURL, to: finalDst)
+                } catch {
+                    try? fm.removeItem(at: tempURL)
+                    throw error
+                }
+
                 await MainActor.run {
                     self?.isBusy = false
-                    self?.lastActionMessage = "已\(actionLabel)：\(finalDst.path)"
-                    self?.scanDisks()
+                    self?.lastActionMessage = AppL10n.t(
+                        zh: "已安全\(actionLabel)：\(finalDst.path)",
+                        en: "Completed safely: \(finalDst.path)"
+                    )
+                    self?.scanDisks(userInitiated: false)
                 }
             } catch {
                 await MainActor.run {
                     self?.isBusy = false
-                    self?.lastActionMessage = "\(actionLabel)失败：\(error.localizedDescription)"
-                    self?.scanDisks()
+                    self?.presentError(
+                        title: errorTitle,
+                        message: error.localizedDescription
+                    )
+                    self?.scanDisks(userInitiated: false)
                 }
             }
+        }
+    }
+
+    private nonisolated static func availableVolumeCapacity(at directoryURL: URL) -> Int64? {
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        guard let values = try? directoryURL.resourceValues(forKeys: keys) else { return nil }
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let standard = values.volumeAvailableCapacity {
+            return Int64(standard)
+        }
+        return nil
+    }
+
+    private nonisolated static func calculateItemSize(at url: URL, using fm: FileManager) -> Int64 {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        if let vals = try? url.resourceValues(forKeys: keys),
+           vals.isRegularFile == true,
+           vals.isSymbolicLink != true {
+            return Int64(vals.fileSize ?? 0)
+        }
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: Array(keys),
+            options: []
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: keys),
+                  vals.isRegularFile == true,
+                  vals.isSymbolicLink != true else {
+                continue
+            }
+            total += Int64(vals.fileSize ?? 0)
+        }
+        return total
+    }
+
+    /// 强制刷新刚写入的数据落盘，降低连续读写后立即断电/拔盘导致的数据丢失风险
+    private nonisolated static func flushCopiedItemToDisk(at url: URL) {
+        let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        if vals?.isRegularFile == true && vals?.isSymbolicLink != true {
+            let fd = Darwin.open(url.path, O_RDONLY)
+            if fd >= 0 {
+                _ = Darwin.fsync(fd)
+                Darwin.close(fd)
+            }
+        } else {
+            Darwin.sync()
         }
     }
 

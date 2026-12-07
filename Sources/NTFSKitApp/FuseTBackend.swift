@@ -9,8 +9,8 @@ public enum FuseTTransport: String, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .smb: return "SMB（推荐 · 速度快）"
-        case .nfs: return "NFSv4（兼容）"
+        case .smb: return AppL10n.t(zh: "SMB（推荐 · 速度快）", en: "SMB (Recommended · Fast)")
+        case .nfs: return AppL10n.t(zh: "NFSv4（兼容）", en: "NFSv4 (Compatible)")
         case .fskit: return "FUSE-T FSKit"
         }
     }
@@ -28,15 +28,27 @@ public struct FuseTEnvironmentStatus: Equatable, Sendable {
 
     public var summary: String {
         if isReady {
-            return "FUSE-T + ntfs-3g 已就绪（免 Apple 开发者账号即可读写 NTFS）"
+            return AppL10n.t(
+                zh: "FUSE-T + ntfs-3g 已就绪（免 Apple 开发者账号即可读写 NTFS）",
+                en: "FUSE-T + ntfs-3g is ready (NTFS read/write enabled)"
+            )
         }
         if !hasFuseTLib {
-            return "未检测到 FUSE-T，请先运行一键安装脚本安装 FUSE-T 与 ntfs-3g"
+            return AppL10n.t(
+                zh: "未检测到 FUSE-T，请先运行一键安装脚本安装 FUSE-T 与 ntfs-3g",
+                en: "FUSE-T not detected. Please run the one-click setup command first."
+            )
         }
         guard ntfs3gPath != nil else {
-            return "已安装 FUSE-T，但未检测到 ntfs-3g，请运行安装脚本编译安装"
+            return AppL10n.t(
+                zh: "已安装 FUSE-T，但未检测到 ntfs-3g，请运行安装脚本编译安装",
+                en: "FUSE-T is installed, but ntfs-3g was not found. Please run the setup command."
+            )
         }
-        return "检测到 ntfs-3g，但它未链接到 libfuse-t（可能是 macFUSE 版本），请运行安装脚本重新编译"
+        return AppL10n.t(
+            zh: "检测到 ntfs-3g，但它未链接到 libfuse-t（可能是 macFUSE 版本），请运行安装脚本重新编译",
+            en: "ntfs-3g was found but is not linked to libfuse-t (possibly a macFUSE build). Please re-run the setup command."
+        )
     }
 }
 
@@ -59,6 +71,8 @@ public enum FuseTError: LocalizedError {
     case invalidPath(String)
     case commandFailed(String)
     case mountVerificationFailed(String)
+    case diskReadFailed(String)
+    case userCanceled
 
     public var errorDescription: String? {
         switch self {
@@ -66,6 +80,9 @@ public enum FuseTError: LocalizedError {
         case .invalidPath(let msg): return msg
         case .commandFailed(let msg): return msg
         case .mountVerificationFailed(let msg): return msg
+        case .diskReadFailed(let msg): return msg
+        case .userCanceled:
+            return AppL10n.t(zh: "已取消管理员授权。", en: "Administrator authorization was canceled.")
         }
     }
 }
@@ -100,11 +117,20 @@ public enum FuseTBackend {
     }
 
     /// 解析 `/sbin/mount` 中由 fuse-t 挂载的卷（SMB / NFS / FSKit）
-    public static func detectActiveFuseTMounts() -> [ActiveFuseTMount] {
-        let output = runProcess("/sbin/mount", arguments: [], timeoutSeconds: 8).stdout
-        var results: [ActiveFuseTMount] = []
+    public static func detectActiveFuseTMounts() throws -> [ActiveFuseTMount] {
+        let res = runProcess("/sbin/mount", arguments: [], timeoutSeconds: 8)
+        guard res.exitCode == 0 else {
+            let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw FuseTError.diskReadFailed(
+                AppL10n.t(
+                    zh: "读取系统挂载列表失败：\(detail.isEmpty ? "exit \(res.exitCode)" : detail)",
+                    en: "Failed to read mounted volumes: \(detail.isEmpty ? "exit \(res.exitCode)" : detail)"
+                )
+            )
+        }
 
-        for rawLine in output.split(separator: "\n") {
+        var results: [ActiveFuseTMount] = []
+        for rawLine in res.stdout.split(separator: "\n") {
             let line = String(rawLine)
             let lowered = line.lowercased()
             guard lowered.contains("fuse-t") || lowered.contains("ntfs-3g") else { continue }
@@ -135,12 +161,26 @@ public enum FuseTBackend {
     }
 
     /// 使用 `diskutil list -plist` 发现所有外接 NTFS 分区（包含当前未挂载的分区）
-    public static func discoverNTFSPartitions() -> [DiskutilPartition] {
+    public static func discoverNTFSPartitions() throws -> [DiskutilPartition] {
         let res = runProcess("/usr/sbin/diskutil", arguments: ["list", "-plist", "external"], timeoutSeconds: 10)
-        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else { return [] }
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+        guard res.exitCode == 0 else {
+            let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw FuseTError.diskReadFailed(
+                AppL10n.t(
+                    zh: "扫描外接硬盘失败（diskutil 错误）：\(detail.isEmpty ? "exit \(res.exitCode)" : detail)",
+                    en: "Failed to scan external drives (diskutil error): \(detail.isEmpty ? "exit \(res.exitCode)" : detail)"
+                )
+            )
+        }
+        guard let data = res.stdout.data(using: .utf8),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let disks = plist["AllDisksAndPartitions"] as? [[String: Any]] else {
-            return []
+            throw FuseTError.diskReadFailed(
+                AppL10n.t(
+                    zh: "解析外接磁盘分区表失败（diskutil 返回格式异常）。",
+                    en: "Failed to parse external disk partition table (unexpected diskutil output)."
+                )
+            )
         }
 
         var partitions: [DiskutilPartition] = []
@@ -155,14 +195,19 @@ public enum FuseTBackend {
 
                 if lowered == "microsoft basic data" {
                     let info = runProcess("/usr/sbin/diskutil", arguments: ["info", "-plist", bsd], timeoutSeconds: 8)
-                    if let infoData = info.stdout.data(using: .utf8),
-                       let infoPlist = try? PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any] {
-                        let fsType = ((infoPlist["FilesystemType"] as? String) ?? "").lowercased()
-                        let fsName = ((infoPlist["FilesystemName"] as? String) ?? "").lowercased()
-                        if !fsType.contains("ntfs") && !fsName.contains("ntfs") {
-                            continue
-                        }
-                    } else {
+                    guard info.exitCode == 0,
+                          let infoData = info.stdout.data(using: .utf8),
+                          let infoPlist = try? PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any] else {
+                        throw FuseTError.diskReadFailed(
+                            AppL10n.t(
+                                zh: "读取外接分区 \(bsd) 信息失败，硬盘可能连接不稳定或存在 I/O 错误。",
+                                en: "Failed to read metadata for external partition \(bsd). The drive connection may be unstable or experiencing I/O errors."
+                            )
+                        )
+                    }
+                    let fsType = ((infoPlist["FilesystemType"] as? String) ?? "").lowercased()
+                    let fsName = ((infoPlist["FilesystemName"] as? String) ?? "").lowercased()
+                    if !fsType.contains("ntfs") && !fsName.contains("ntfs") {
                         continue
                     }
                 }
@@ -197,20 +242,31 @@ public enum FuseTBackend {
 
         let safeBSD = sanitizeBSDName(bsdName)
         guard !safeBSD.isEmpty else {
-            throw FuseTError.commandFailed("无效的磁盘设备标识符：\(bsdName)")
+            throw FuseTError.commandFailed(
+                AppL10n.t(
+                    zh: "无效的磁盘设备标识符：\(bsdName)",
+                    en: "Invalid disk device identifier: \(bsdName)"
+                )
+            )
         }
+
+        // 硬性安全校验：绝不允许对内置系统盘、整盘或非 NTFS 分区执行卸载/挂载
+        try verifyExternalNTFSPartition(bsdName: safeBSD)
 
         let safeVolName = sanitizeVolumeName(volumeName.isEmpty ? safeBSD : volumeName)
         let mountPath = chooseAvailableMountPoint(baseName: safeVolName)
         guard isSafeVolumesMountPoint(mountPath) else {
-            throw FuseTError.invalidPath("不安全的挂载路径：\(mountPath)")
+            throw FuseTError.invalidPath(
+                AppL10n.t(zh: "不安全的挂载路径：\(mountPath)", en: "Unsafe mount path: \(mountPath)")
+            )
         }
         let devPath = "/dev/\(safeBSD)"
 
         // 构建安全的管理员提权命令：
-        // 1) 不使用强制卸载，若原只读卷仍被占用则直接中止并报错；
-        // 2) 创建挂载目录并调用 ntfs-3g。
-        let mountOpts = "volname=\(safeVolName),auto_xattr,noappledouble,backend=\(transport.rawValue)"
+        // 1) 绝不使用强制卸载（umount -f）或危险选项（remove_hiberfile / force），
+        //    若原卷仍被占用或处于 Windows 休眠脏状态则安全中止；
+        // 2) 启用 windows_names，禁止写入 Windows/NTFS 非法文件名字符，防止目录项损坏。
+        let mountOpts = "volname=\(safeVolName),auto_xattr,noappledouble,windows_names,backend=\(transport.rawValue)"
         let scriptCommand = """
         if /sbin/mount | /usr/bin/grep -Fq \(shellQuote(devPath + " on ")); then
             /usr/sbin/diskutil unmount \(shellQuote(devPath)) || exit 1
@@ -222,7 +278,17 @@ public enum FuseTBackend {
         let result = runWithAdminPrivileges(scriptCommand)
         guard result.exitCode == 0 else {
             let errText = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw FuseTError.commandFailed(errText.isEmpty ? "管理员授权取消或挂载失败（请确认硬盘未被占用或处于 Windows 休眠状态）" : errText)
+            if isUserCanceledAppleScriptError(errText) {
+                throw FuseTError.userCanceled
+            }
+            throw FuseTError.commandFailed(
+                errText.isEmpty
+                    ? AppL10n.t(
+                        zh: "挂载失败，请确认硬盘未被占用且未处于 Windows 休眠状态。",
+                        en: "Mount failed. Please make sure the drive is not in use and not in a Windows hibernated state."
+                    )
+                    : errText
+            )
         }
 
         // 挂载后验证目录可读（避免僵尸 NFS/SMB 挂载假阳性）
@@ -237,20 +303,84 @@ public enum FuseTBackend {
         }
 
         guard verified else {
-            throw FuseTError.mountVerificationFailed("挂载命令已返回，但目录 \(mountPath) 暂不可访问，请检查硬盘是否处于 Windows 休眠状态。")
+            throw FuseTError.mountVerificationFailed(
+                AppL10n.t(
+                    zh: "挂载命令已返回，但目录 \(mountPath) 暂不可访问，请检查硬盘是否处于 Windows 休眠状态或连接异常。",
+                    en: "The mount command returned, but \(mountPath) is not accessible. Check whether the drive is in a Windows hibernated state or disconnected."
+                )
+            )
         }
 
         return URL(fileURLWithPath: mountPath)
     }
 
-    /// 安全卸载 FUSE-T 挂载的卷（严格校验 /Volumes 路径，绝不吞掉 umount 失败状态）
-    public static func unmountFuseT(mountPoint: String) throws {
-        guard isSafeVolumesMountPoint(mountPoint) else {
-            throw FuseTError.invalidPath("拒绝卸载非 /Volumes 下的路径：\(mountPoint)")
+    /// 挂载前强校验：必须是外接（Internal == false）的 NTFS 分区，彻底杜绝误触 Mac 内置系统盘
+    private static func verifyExternalNTFSPartition(bsdName: String) throws {
+        let info = runProcess("/usr/sbin/diskutil", arguments: ["info", "-plist", bsdName], timeoutSeconds: 8)
+        guard info.exitCode == 0,
+              let data = info.stdout.data(using: .utf8),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            throw FuseTError.commandFailed(
+                AppL10n.t(
+                    zh: "安全校验失败：无法读取磁盘 \(bsdName) 的元数据，已中止挂载。",
+                    en: "Safety check failed: unable to read metadata for \(bsdName). Mount aborted."
+                )
+            )
         }
 
-        // 严格区分 umount 失败与 rmdir 清理，防止 umount 失败被 `|| true` 掩盖
+        if let isInternal = plist["Internal"] as? Bool, isInternal {
+            throw FuseTError.commandFailed(
+                AppL10n.t(
+                    zh: "安全拦截：\(bsdName) 属于 Mac 内置磁盘，禁止通过 NTFS 工具操作。",
+                    en: "Safety block: \(bsdName) is an internal Mac disk and cannot be mounted by NTFS Kit Pro."
+                )
+            )
+        }
+        if let isWhole = plist["WholeDisk"] as? Bool, isWhole {
+            throw FuseTError.commandFailed(
+                AppL10n.t(
+                    zh: "安全拦截：\(bsdName) 是整盘设备而非分区，已中止操作。",
+                    en: "Safety block: \(bsdName) is a whole-disk device rather than a partition. Operation aborted."
+                )
+            )
+        }
+        if let mp = plist["MountPoint"] as? String, (mp == "/" || mp.hasPrefix("/System")) {
+            throw FuseTError.commandFailed(
+                AppL10n.t(
+                    zh: "安全拦截：检测到系统挂载点 \(mp)，已拒绝操作。",
+                    en: "Safety block: system mount point \(mp) detected. Operation denied."
+                )
+            )
+        }
+
+        let fsType = ((plist["FilesystemType"] as? String) ?? "").lowercased()
+        let fsName = ((plist["FilesystemName"] as? String) ?? "").lowercased()
+        let content = ((plist["Content"] as? String) ?? "").lowercased()
+        let isNTFS = fsType.contains("ntfs") || fsName.contains("ntfs") || content.contains("ntfs")
+        guard isNTFS else {
+            throw FuseTError.commandFailed(
+                AppL10n.t(
+                    zh: "安全拦截：\(bsdName) 不是 NTFS 分区（当前类型：\(content.isEmpty ? "未知" : content)），已拒绝挂载。",
+                    en: "Safety block: \(bsdName) is not an NTFS partition (type: \(content.isEmpty ? "unknown" : content)). Mount denied."
+                )
+            )
+        }
+    }
+
+    /// 安全卸载 FUSE-T 挂载的卷（先 sync 落盘，再安全 umount，并二次校验确实已卸载）
+    public static func unmountFuseT(mountPoint: String) throws {
+        guard isSafeVolumesMountPoint(mountPoint) else {
+            throw FuseTError.invalidPath(
+                AppL10n.t(
+                    zh: "拒绝卸载非 /Volumes 下的路径：\(mountPoint)",
+                    en: "Refused to unmount path outside /Volumes: \(mountPoint)"
+                )
+            )
+        }
+
+        // 卸载前先 sync 刷新连续读写产生的脏缓存，严禁使用 umount -f，并区分 umount 与 rmdir 结果
         let cmd = """
+        /bin/sync
         if /sbin/umount \(shellQuote(mountPoint)); then
             /bin/rmdir \(shellQuote(mountPoint)) >/dev/null 2>&1 || true
         else
@@ -260,11 +390,74 @@ public enum FuseTBackend {
         let res = runWithAdminPrivileges(cmd)
         guard res.exitCode == 0 else {
             let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw FuseTError.commandFailed(errText.isEmpty ? "卸载失败，请确认访达或其他程序没有正在占用该硬盘上的文件。" : errText)
+            if isUserCanceledAppleScriptError(errText) {
+                throw FuseTError.userCanceled
+            }
+            throw FuseTError.commandFailed(
+                errText.isEmpty
+                    ? AppL10n.t(
+                        zh: "卸载失败，请确认访达或其他程序没有正在占用该硬盘上的文件。",
+                        en: "Unmount failed. Please make sure Finder or other apps are not using files on this drive."
+                    )
+                    : errText
+            )
+        }
+
+        // 二次确认：检查 /sbin/mount 输出，确保该路径确实已经脱离挂载表后再提示用户可拔盘
+        let mountOutput = runProcess("/sbin/mount", arguments: [], timeoutSeconds: 8).stdout
+        let marker = " on \(mountPoint) ("
+        if mountOutput.contains(marker) {
+            throw FuseTError.commandFailed(
+                AppL10n.t(
+                    zh: "卸载后检测到 \(mountPoint) 仍处于挂载状态，请勿拔出硬盘并关闭占用程序后重试。",
+                    en: "\(mountPoint) is still mounted after unmount. Do not unplug the drive—close any apps using it and try again."
+                )
+            )
         }
     }
 
+    /// 根据底层错误信息提供中英文操作建议
+    public static func recoverySuggestion(for errorMessage: String) -> String? {
+        let lower = errorMessage.lowercased()
+        if lower.contains("hibernat") || lower.contains("unsafe state") || lower.contains("fast restart") {
+            return AppL10n.t(
+                zh: "建议：该硬盘在 Windows 中启用了「快速启动」或休眠，请先插回 Windows 电脑执行完整「重启/关机」后再接入 Mac（切勿强行写入以免损坏数据）。",
+                en: "Tip: This drive is in a Windows hibernated/Fast Startup state. Reconnect it to Windows, perform a full shutdown/restart, and then reconnect to Mac."
+            )
+        }
+        if lower.contains("resource busy") || lower.contains("in use") || lower.contains("占用") {
+            return AppL10n.t(
+                zh: "建议：请关闭正在访问该硬盘的访达窗口、终端或其他应用，然后重试。",
+                en: "Tip: Close any Finder windows, Terminal sessions, or apps accessing this drive, then try again."
+            )
+        }
+        if lower.contains("permission denied") || lower.contains("operation not permitted") || lower.contains("权限") {
+            return AppL10n.t(
+                zh: "建议：请在「系统设置 → 隐私与安全性 → 文件与文件夹 / 完全磁盘访问权限」中授予 NTFS Kit Pro 权限。",
+                en: "Tip: Grant access to NTFS Kit Pro in System Settings → Privacy & Security → Files & Folders / Full Disk Access."
+            )
+        }
+        if lower.contains("input/output error") || lower.contains("i/o") || lower.contains("超时") || lower.contains("timed out") {
+            return AppL10n.t(
+                zh: "建议：请检查 USB 数据线与供电是否稳定，避免通过无供电拓展坞连续读写大容量硬盘。",
+                en: "Tip: Check your USB cable and power supply. Avoid unpowered hubs during continuous read/write transfers."
+            )
+        }
+        if lower.contains("no space") || lower.contains("空间不足") {
+            return AppL10n.t(
+                zh: "建议：请清理目标磁盘空间，确保留有足够余量后再重新写入。",
+                en: "Tip: Free up space on the destination volume and try again."
+            )
+        }
+        return nil
+    }
+
     // MARK: - Helpers
+
+    private static func isUserCanceledAppleScriptError(_ stderr: String) -> Bool {
+        let lower = stderr.lowercased()
+        return lower.contains("user canceled") || lower.contains("(-128)") || lower.contains("用户已取消")
+    }
 
     /// 严格校验路径位于 /Volumes/<单级目录名> 且不含路径穿越
     public static func isSafeVolumesMountPoint(_ path: String) -> Bool {
@@ -379,7 +572,14 @@ public enum FuseTBackend {
             process.terminate()
             _ = waitSemaphore.wait(timeout: .now() + 2)
             _ = group.wait(timeout: .now() + 2)
-            return (-2, "", "命令执行超时（\(Int(timeoutSeconds)) 秒）")
+            return (
+                -2,
+                "",
+                AppL10n.t(
+                    zh: "命令执行超时（\(Int(timeoutSeconds)) 秒）",
+                    en: "Command timed out after \(Int(timeoutSeconds)) seconds"
+                )
+            )
         }
 
         _ = group.wait(timeout: .now() + 5)

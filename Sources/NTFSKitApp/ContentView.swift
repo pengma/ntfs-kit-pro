@@ -4,6 +4,7 @@ struct ContentView: View {
     @ObservedObject var monitor: DiskMonitor
 
     var body: some View {
+        let _ = monitor.appLanguage
         VStack(alignment: .leading, spacing: 16) {
             headerSection
             fuseBackendBanner
@@ -27,7 +28,23 @@ struct ContentView: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 620, minHeight: 450)
+        .frame(minWidth: 640, minHeight: 450)
+        .sheet(isPresented: $monitor.isSettingsPresented) {
+            AppSettingsView(monitor: monitor, showDoneButton: true)
+        }
+        .alert(item: $monitor.activeErrorAlert) { alertItem in
+            let fullMessage: String
+            if let suggestion = alertItem.suggestion, !suggestion.isEmpty {
+                fullMessage = "\(alertItem.message)\n\n\(suggestion)"
+            } else {
+                fullMessage = alertItem.message
+            }
+            return Alert(
+                title: Text(alertItem.title),
+                message: Text(fullMessage),
+                dismissButton: .default(Text(AppL10n.t(zh: "确定", en: "OK")))
+            )
+        }
     }
 
     private var headerSection: some View {
@@ -35,25 +52,35 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("NTFS Kit Pro")
                     .font(.title2.bold())
-                Text("FUSE-T + ntfs-3g 本地读写后端 · 兼容 macOS 27")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                Text(AppL10n.t(
+                    zh: "FUSE-T + ntfs-3g 本地读写后端 · 兼容 macOS 27",
+                    en: "FUSE-T + ntfs-3g User-Space Backend · macOS 27 Ready"
+                ))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
             }
             Spacer()
-            Picker("后端", selection: $monitor.selectedTransport) {
+            Picker(AppL10n.t(zh: "后端", en: "Backend"), selection: $monitor.selectedTransport) {
                 ForEach(FuseTTransport.allCases) { mode in
                     Text(mode.displayName).tag(mode)
                 }
             }
             .pickerStyle(.menu)
-            .frame(width: 170)
+            .frame(width: 175)
 
             Button {
-                monitor.refresh()
+                monitor.refresh(userInitiated: true)
             } label: {
-                Label("刷新", systemImage: "arrow.clockwise")
+                Label(AppL10n.t(zh: "刷新", en: "Refresh"), systemImage: "arrow.clockwise")
             }
             .disabled(monitor.isBusy)
+
+            Button {
+                monitor.isSettingsPresented = true
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .help(AppL10n.t(zh: "设置", en: "Settings"))
         }
     }
 
@@ -67,12 +94,12 @@ struct ContentView: View {
                 .lineLimit(2)
             Spacer()
             if !monitor.fuseStatus.isReady {
-                Button("复制一键安装命令") {
+                Button(AppL10n.t(zh: "复制一键安装命令", en: "Copy Setup Command")) {
                     monitor.copyInstallCommand()
                 }
                 .buttonStyle(.borderedProminent)
             } else if monitor.selectedTransport == .fskit {
-                Button("系统扩展设置") {
+                Button(AppL10n.t(zh: "系统扩展设置", en: "Extension Settings")) {
                     monitor.openFileSystemExtensionsSettings()
                 }
                 .buttonStyle(.bordered)
@@ -89,12 +116,15 @@ struct ContentView: View {
                 Image(systemName: "externaldrive.badge.questionmark")
                     .font(.system(size: 38))
                     .foregroundStyle(.secondary)
-                Text("未检测到 NTFS 外接硬盘")
+                Text(AppL10n.t(zh: "未检测到 NTFS 外接硬盘", en: "No External NTFS Drives Detected"))
                     .font(.headline)
-                Text("插入 NTFS 格式的移动硬盘或 U 盘后，这里会自动识别；点击「挂载为可读写」即可向硬盘写入文件。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                Text(AppL10n.t(
+                    zh: "插入 NTFS 格式的移动硬盘或 U 盘后，这里会自动识别；点击「挂载为可读写」即可向硬盘写入文件。",
+                    en: "Connect an NTFS external drive or USB stick to detect it automatically. Click \"Mount Read/Write\" to enable writing."
+                ))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding()
@@ -111,11 +141,62 @@ struct ContentView: View {
     }
 }
 
+struct AppSettingsView: View {
+    @ObservedObject var monitor: DiskMonitor
+    var showDoneButton: Bool = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let _ = monitor.appLanguage
+        VStack(alignment: .leading, spacing: 16) {
+            Text(AppL10n.t(zh: "偏好设置", en: "Settings"))
+                .font(.title3.bold())
+
+            Form {
+                Picker(AppL10n.t(zh: "显示语言", en: "Language"), selection: $monitor.appLanguage) {
+                    ForEach(AppLanguage.allCases) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Picker(AppL10n.t(zh: "默认挂载后端", en: "Default Mount Backend"), selection: $monitor.selectedTransport) {
+                    ForEach(FuseTTransport.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+            .formStyle(.grouped)
+
+            Text(AppL10n.t(
+                zh: "默认跟随 macOS 系统语言（支持简体中文与英文），切换后立即生效。",
+                en: "Follows macOS system language by default (Chinese & English). Changes take effect immediately."
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            if showDoneButton {
+                HStack {
+                    Spacer()
+                    Button(AppL10n.t(zh: "完成", en: "Done")) {
+                        dismiss()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+    }
+}
+
 private struct VolumeCardView: View {
     let volume: NTFSVolumeInfo
     @ObservedObject var monitor: DiskMonitor
 
     var body: some View {
+        let _ = monitor.appLanguage
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "externaldrive.fill")
@@ -144,9 +225,15 @@ private struct VolumeCardView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: volume.usedFraction)
                     HStack {
-                        Text("已用 \(ByteCountFormatter.string(fromByteCount: volume.usedBytes, countStyle: .file))")
+                        Text(AppL10n.t(
+                            zh: "已用 \(ByteCountFormatter.string(fromByteCount: volume.usedBytes, countStyle: .file))",
+                            en: "Used \(ByteCountFormatter.string(fromByteCount: volume.usedBytes, countStyle: .file))"
+                        ))
                         Spacer()
-                        Text("可用 \(ByteCountFormatter.string(fromByteCount: volume.freeBytes, countStyle: .file)) / 总计 \(ByteCountFormatter.string(fromByteCount: volume.totalBytes, countStyle: .file))")
+                        Text(AppL10n.t(
+                            zh: "可用 \(ByteCountFormatter.string(fromByteCount: volume.freeBytes, countStyle: .file)) / 总计 \(ByteCountFormatter.string(fromByteCount: volume.totalBytes, countStyle: .file))",
+                            en: "Free \(ByteCountFormatter.string(fromByteCount: volume.freeBytes, countStyle: .file)) / Total \(ByteCountFormatter.string(fromByteCount: volume.totalBytes, countStyle: .file))"
+                        ))
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -155,7 +242,7 @@ private struct VolumeCardView: View {
 
             HStack(spacing: 8) {
                 if volume.isReadOnly || !volume.isMounted {
-                    Button("挂载为可读写") {
+                    Button(AppL10n.t(zh: "挂载为可读写", en: "Mount Read/Write")) {
                         monitor.mountReadWrite(volume)
                     }
                     .buttonStyle(.borderedProminent)
@@ -163,13 +250,14 @@ private struct VolumeCardView: View {
                 }
 
                 if volume.isMounted {
-                    Button("在访达中打开") {
+                    Button(AppL10n.t(zh: "在访达中打开", en: "Open in Finder")) {
                         monitor.openInFinder(volume)
                     }
-                    Button("拷入 Mac…") {
+                    Button(AppL10n.t(zh: "拷入 Mac…", en: "Copy to Mac…")) {
                         monitor.copyFileFromVolumeToMac(volume)
                     }
-                    Button("写入硬盘…") {
+                    .disabled(monitor.isBusy)
+                    Button(AppL10n.t(zh: "写入硬盘…", en: "Write to Drive…")) {
                         monitor.copyFileFromMacToVolume(volume)
                     }
                     .disabled(volume.isReadOnly || monitor.isBusy)
@@ -178,7 +266,9 @@ private struct VolumeCardView: View {
                 Spacer()
 
                 if volume.isMounted {
-                    Button(volume.isFuseTMount ? "安全卸载" : "安全推出") {
+                    Button(volume.isFuseTMount
+                           ? AppL10n.t(zh: "安全卸载", en: "Safe Unmount")
+                           : AppL10n.t(zh: "安全推出", en: "Eject")) {
                         monitor.eject(volume)
                     }
                     .disabled(monitor.isBusy)
