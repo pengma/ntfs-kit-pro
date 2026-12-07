@@ -137,6 +137,8 @@ public final class DiskMonitor: ObservableObject {
     /// 统一错误弹窗入口：主窗口可见时使用 SwiftUI Alert，仅菜单栏模式下自动弹出原生 NSAlert，确保用户绝不遗漏任何错误
     public func presentError(title: String, message: String, suggestion: String? = nil) {
         let resolvedSuggestion = suggestion ?? FuseTBackend.recoverySuggestion(for: message)
+        let lower = message.lowercased()
+        let needsFDA = lower.contains("operation not permitted") || lower.contains("permission denied") || lower.contains("full disk access") || lower.contains("完全磁盘访问")
         lastActionMessage = "\(title)：\(message)"
 
         let hasVisibleWindow = NSApp.windows.contains { win in
@@ -146,7 +148,8 @@ public final class DiskMonitor: ObservableObject {
             activeErrorAlert = AppErrorAlert(
                 title: title,
                 message: message,
-                suggestion: resolvedSuggestion
+                suggestion: resolvedSuggestion,
+                offerFullDiskAccessSettings: needsFDA
             )
         } else {
             NSApp.activate(ignoringOtherApps: true)
@@ -158,8 +161,16 @@ public final class DiskMonitor: ObservableObject {
             } else {
                 alert.informativeText = message
             }
-            alert.addButton(withTitle: AppL10n.t(zh: "确定", en: "OK"))
-            alert.runModal()
+            if needsFDA {
+                alert.addButton(withTitle: AppL10n.t(zh: "打开完全磁盘访问权限", en: "Open Full Disk Access"))
+                alert.addButton(withTitle: AppL10n.t(zh: "取消", en: "Cancel"))
+                if alert.runModal() == .alertFirstButtonReturn {
+                    openFullDiskAccessSettings()
+                }
+            } else {
+                alert.addButton(withTitle: AppL10n.t(zh: "确定", en: "OK"))
+                alert.runModal()
+            }
         }
     }
 
@@ -234,7 +245,14 @@ public final class DiskMonitor: ObservableObject {
         var errors: [String] = []
         let fm = FileManager.default
 
-        // 1. 检测 FUSE-T 挂载的读写 NTFS 卷
+        // 1. 检测 FUSE-T 挂载的读写 NTFS 卷（结合 ps 真实进程表反查对应 /dev/disk*，跨 App 重启不丢映射）
+        let liveNtfs3gMap = FuseTBackend.activeNtfs3gMountMap()
+        var mergedBSDMap = knownFuseTBSDMap
+        for (mp, bsd) in liveNtfs3gMap {
+            mergedBSDMap[mp] = bsd
+        }
+        var activeFuseSignatures: [(name: String, totalBytes: Int64)] = []
+
         do {
             let activeFuseMounts = try FuseTBackend.detectActiveFuseTMounts()
             for mount in activeFuseMounts {
@@ -252,21 +270,24 @@ public final class DiskMonitor: ObservableObject {
                     )
                 }
 
-                let knownBSD = knownFuseTBSDMap[mount.mountPoint]
-                let id = knownBSD ?? mount.mountPoint
+                let knownBSD = mergedBSDMap[mount.mountPoint]
+                let id = mount.mountPoint
+                let resolvedName = values?.volumeName ?? mount.volumeName
+                let totalBytes = Int64(values?.volumeTotalCapacity ?? 0)
                 seenMountPaths.insert(mount.mountPoint)
                 if let knownBSD { seenBSDs.insert(knownBSD) }
+                activeFuseSignatures.append((name: resolvedName, totalBytes: totalBytes))
 
                 byID[id] = NTFSVolumeInfo(
                     id: id,
                     bsdName: knownBSD,
-                    volumeName: values?.volumeName ?? mount.volumeName,
+                    volumeName: resolvedName,
                     mountPath: url,
                     filesystemType: mount.backendType,
                     isReadOnly: false,
                     isMounted: true,
                     isFuseTMount: true,
-                    totalBytes: Int64(values?.volumeTotalCapacity ?? 0),
+                    totalBytes: totalBytes,
                     freeBytes: Int64(values?.volumeAvailableCapacity ?? 0),
                     busProtocol: AppL10n.t(zh: "FUSE-T 用户态", en: "FUSE-T User-Space")
                 )
@@ -338,12 +359,20 @@ public final class DiskMonitor: ObservableObject {
             }
         }
 
-        // 3. 检测 diskutil 发现但尚未挂载的外接 NTFS 分区
+        // 3. 检测 diskutil 发现但尚未挂载的外接 NTFS 分区（去重已被 FUSE-T 挂载的同一分区）
         do {
             let diskutilParts = try FuseTBackend.discoverNTFSPartitions()
             for part in diskutilParts {
                 if seenBSDs.contains(part.bsdName) { continue }
                 if let mp = part.mountPoint, seenMountPaths.contains(mp) { continue }
+                // 兜底去重：如果某个 FUSE-T 已挂载卷与当前未挂载分区名称相同且总容量误差在 1% 以内，说明是同一分区
+                let isDuplicateOfFuseMount = activeFuseSignatures.contains { sig in
+                    let nameMatches = sig.name.caseInsensitiveCompare(part.volumeName) == .orderedSame
+                    let sizeClose = sig.totalBytes > 0 && part.sizeBytes > 0
+                        && abs(sig.totalBytes - part.sizeBytes) <= max(part.sizeBytes / 100, 64 * 1024 * 1024)
+                    return nameMatches && sizeClose
+                }
+                if isDuplicateOfFuseMount { continue }
 
                 byID[part.bsdName] = NTFSVolumeInfo(
                     id: part.bsdName,
@@ -517,6 +546,12 @@ public final class DiskMonitor: ObservableObject {
 
     public func openFileSystemExtensionsSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
             NSWorkspace.shared.open(url)
         }
     }

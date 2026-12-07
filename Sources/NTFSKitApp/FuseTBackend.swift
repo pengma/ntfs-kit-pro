@@ -160,6 +160,35 @@ public enum FuseTBackend {
         return results
     }
 
+    /// 通过 `ps -ax -o args` 反查正在运行的 `ntfs-3g` 进程，建立 mountPoint -> bsdName 真实映射（跨 App 重启仍准确，彻底防止同一分区重复挂载）
+    public static func activeNtfs3gMountMap() -> [String: String] {
+        let res = runProcess("/bin/ps", arguments: ["-ax", "-o", "args"], timeoutSeconds: 5)
+        guard res.exitCode == 0 else { return [:] }
+        var map: [String: String] = [:]
+        for rawLine in res.stdout.split(separator: "\n") {
+            let line = String(rawLine)
+            guard line.contains("ntfs-3g"), let devRange = line.range(of: "/dev/disk") else { continue }
+            // 提取 /dev/diskXsY
+            let afterDev = line[devRange.lowerBound...]
+            let devToken = afterDev.prefix { !$0.isWhitespace }
+            let bsd = sanitizeBSDName(String(devToken))
+            guard !bsd.isEmpty else { continue }
+            // 提取 /Volumes/... 挂载点（到 " -o" 或行尾为止，支持挂载名含空格）
+            guard let volRange = line.range(of: "/Volumes/") else { continue }
+            let afterVol = line[volRange.lowerBound...]
+            let mountPoint: String
+            if let optRange = afterVol.range(of: " -o") {
+                mountPoint = String(afterVol[..<optRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            } else {
+                mountPoint = String(afterVol).trimmingCharacters(in: .whitespaces)
+            }
+            if isSafeVolumesMountPoint(mountPoint) {
+                map[mountPoint] = bsd
+            }
+        }
+        return map
+    }
+
     /// 使用 `diskutil list -plist` 发现所有外接 NTFS 分区（包含当前未挂载的分区）
     public static func discoverNTFSPartitions() throws -> [DiskutilPartition] {
         let res = runProcess("/usr/sbin/diskutil", arguments: ["list", "-plist", "external"], timeoutSeconds: 10)
@@ -253,6 +282,17 @@ public enum FuseTBackend {
         // 硬性安全校验：绝不允许对内置系统盘、整盘或非 NTFS 分区执行卸载/挂载
         try verifyExternalNTFSPartition(bsdName: safeBSD)
 
+        // 严禁对同一块设备重复启动第二个 ntfs-3g 进程（并发写同一原始设备会引发 -1407 与 MFT 缓存冲突）
+        let runningMap = activeNtfs3gMountMap()
+        if let existingMount = runningMap.first(where: { $0.value == safeBSD })?.key {
+            throw FuseTError.commandFailed(
+                AppL10n.t(
+                    zh: "分区 /dev/\(safeBSD) 已挂载在 \(existingMount)，禁止重复挂载以保护数据安全。",
+                    en: "Partition /dev/\(safeBSD) is already mounted at \(existingMount). Double-mounting is blocked to protect your data."
+                )
+            )
+        }
+
         let safeVolName = sanitizeVolumeName(volumeName.isEmpty ? safeBSD : volumeName)
         let mountPath = chooseAvailableMountPoint(baseName: safeVolName)
         guard isSafeVolumesMountPoint(mountPath) else {
@@ -263,10 +303,9 @@ public enum FuseTBackend {
         let devPath = "/dev/\(safeBSD)"
 
         // 构建安全的管理员提权命令：
-        // 1) 绝不使用强制卸载（umount -f）或危险选项（remove_hiberfile / force），
-        //    若原卷仍被占用或处于 Windows 休眠脏状态则安全中止；
-        // 2) 启用 windows_names，禁止写入 Windows/NTFS 非法文件名字符，防止目录项损坏。
-        let mountOpts = "volname=\(safeVolName),auto_xattr,noappledouble,windows_names,backend=\(transport.rawValue)"
+        // 1) 绝不使用强制卸载（umount -f）或危险选项（remove_hiberfile / force）；
+        // 2) 移除与 FUSE-T SMB 冲突的 noappledouble/auto_xattr（避免访达写入报 -1407），保留 windows_names 保护 NTFS 目录项。
+        let mountOpts = "volname=\(safeVolName),windows_names,backend=\(transport.rawValue)"
         let scriptCommand = """
         if /sbin/mount | /usr/bin/grep -Fq \(shellQuote(devPath + " on ")); then
             /usr/sbin/diskutil unmount \(shellQuote(devPath)) || exit 1
@@ -419,6 +458,13 @@ public enum FuseTBackend {
     /// 根据底层错误信息提供中英文操作建议
     public static func recoverySuggestion(for errorMessage: String) -> String? {
         let lower = errorMessage.lowercased()
+        // 优先识别 macOS TCC 权限拦截：ntfs-3g 在遇到 EPERM (Operation not permitted) 时会误报 exit 14 的 Windows 休眠文案
+        if lower.contains("operation not permitted") || lower.contains("permission denied") || lower.contains("完全磁盘访问") || lower.contains("full disk access") {
+            return AppL10n.t(
+                zh: "原因：macOS 拦截了对原始磁盘设备的读写权限（并非硬盘损坏或 Windows 休眠）。请前往「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，添加并开启 NTFS Kit Pro（以及终端/Terminal），然后退出并重新打开 App 即可正常挂载。",
+                en: "Cause: macOS blocked raw block-device access (not drive corruption or Windows hibernation). Go to System Settings → Privacy & Security → Full Disk Access, add and enable NTFS Kit Pro, then relaunch the app and try again."
+            )
+        }
         if lower.contains("hibernat") || lower.contains("unsafe state") || lower.contains("fast restart") {
             return AppL10n.t(
                 zh: "建议：该硬盘在 Windows 中启用了「快速启动」或休眠，请先插回 Windows 电脑执行完整「重启/关机」后再接入 Mac（切勿强行写入以免损坏数据）。",
@@ -429,12 +475,6 @@ public enum FuseTBackend {
             return AppL10n.t(
                 zh: "建议：请关闭正在访问该硬盘的访达窗口、终端或其他应用，然后重试。",
                 en: "Tip: Close any Finder windows, Terminal sessions, or apps accessing this drive, then try again."
-            )
-        }
-        if lower.contains("permission denied") || lower.contains("operation not permitted") || lower.contains("权限") {
-            return AppL10n.t(
-                zh: "建议：请在「系统设置 → 隐私与安全性 → 文件与文件夹 / 完全磁盘访问权限」中授予 NTFS Kit Pro 权限。",
-                en: "Tip: Grant access to NTFS Kit Pro in System Settings → Privacy & Security → Files & Folders / Full Disk Access."
             )
         }
         if lower.contains("input/output error") || lower.contains("i/o") || lower.contains("超时") || lower.contains("timed out") {

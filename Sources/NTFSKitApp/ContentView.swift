@@ -41,6 +41,16 @@ struct ContentView: View {
             } else {
                 fullMessage = alertItem.message
             }
+            if alertItem.offerFullDiskAccessSettings {
+                return Alert(
+                    title: Text(alertItem.title),
+                    message: Text(fullMessage),
+                    primaryButton: .default(Text(AppL10n.t(zh: "打开完全磁盘访问权限", en: "Open Full Disk Access"))) {
+                        monitor.openFullDiskAccessSettings()
+                    },
+                    secondaryButton: .cancel(Text(AppL10n.t(zh: "关闭", en: "Close")))
+                )
+            }
             return Alert(
                 title: Text(alertItem.title),
                 message: Text(fullMessage),

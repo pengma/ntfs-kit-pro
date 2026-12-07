@@ -60,10 +60,17 @@ public struct AppErrorAlert: Identifiable, Equatable, Sendable {
     public let title: String
     public let message: String
     public let suggestion: String?
+    public let offerFullDiskAccessSettings: Bool
 
-    public init(title: String, message: String, suggestion: String? = nil) {
+    public init(
+        title: String,
+        message: String,
+        suggestion: String? = nil,
+        offerFullDiskAccessSettings: Bool = false
+    ) {
         self.title = title
         self.message = message
         self.suggestion = suggestion
+        self.offerFullDiskAccessSettings = offerFullDiskAccessSettings
     }
 }
