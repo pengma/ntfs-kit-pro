@@ -1,0 +1,24 @@
+# Swift Package Manager & Build Artifacts
+.idea
+.build/
+.swiftpm/
+build/
+*.dmg
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+
+# Signing & Provisioning Profiles (never commit personal certs/profiles)
+*.provisionprofile
+*.mobileprovision
+*.p12
+*.cer
+
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
