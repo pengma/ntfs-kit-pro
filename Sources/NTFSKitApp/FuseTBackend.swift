@@ -29,8 +29,8 @@ public struct FuseTEnvironmentStatus: Equatable, Sendable {
     public var summary: String {
         if isReady {
             return AppL10n.t(
-                zh: "FUSE-T + ntfs-3g 已就绪（免 Apple 开发者账号即可读写 NTFS）",
-                en: "FUSE-T + ntfs-3g is ready (NTFS read/write enabled)"
+                zh: "FUSE-T + ntfs-3g 已就绪",
+                en: "FUSE-T + ntfs-3g is ready"
             )
         }
         if !hasFuseTLib {
@@ -514,10 +514,12 @@ public enum FuseTBackend {
     }
 
     private static func runWithAdminPrivileges(_ shellCommand: String) -> (exitCode: Int32, stdout: String, stderr: String) {
+        // 在 AppleScript 字符串中使用 \n 保留真实换行，避免把 then/else 后的换行错误替换成 "; " 导致 /bin/sh 语法错误
         let escapedForAppleScript = shellCommand
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "; ")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: "\\n")
         let appleScript = "do shell script \"\(escapedForAppleScript)\" with administrator privileges"
         return runProcess("/usr/bin/osascript", arguments: ["-e", appleScript], timeoutSeconds: 120)
     }

@@ -5,9 +5,11 @@ struct ContentView: View {
 
     var body: some View {
         let _ = monitor.appLanguage
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             headerSection
-            fuseBackendBanner
+            if !monitor.fuseStatus.isReady || monitor.selectedTransport == .fskit {
+                fuseBackendBanner
+            }
             volumeListSection
             if let message = monitor.lastActionMessage {
                 HStack(spacing: 8) {
@@ -28,7 +30,7 @@ struct ContentView: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 640, minHeight: 450)
+        .frame(minWidth: 700, minHeight: 450)
         .sheet(isPresented: $monitor.isSettingsPresented) {
             AppSettingsView(monitor: monitor, showDoneButton: true)
         }
@@ -48,17 +50,30 @@ struct ContentView: View {
     }
 
     private var headerSection: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("NTFS Kit Pro")
-                    .font(.title2.bold())
-                Text(AppL10n.t(
-                    zh: "FUSE-T + ntfs-3g 本地读写后端 · 兼容 macOS 27",
-                    en: "FUSE-T + ntfs-3g User-Space Backend · macOS 27 Ready"
-                ))
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+        HStack(alignment: .center, spacing: 10) {
+            Text(AppL10n.t(zh: "外接 NTFS 硬盘", en: "External NTFS Drives"))
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(monitor.fuseStatus.isReady ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text(monitor.fuseStatus.isReady
+                     ? AppL10n.t(zh: "读写就绪", en: "Ready")
+                     : AppL10n.t(zh: "待安装驱动", en: "Setup Needed"))
+                    .font(.caption.weight(.medium))
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                (monitor.fuseStatus.isReady ? Color.green : Color.orange).opacity(0.14),
+                in: Capsule()
+            )
+            .foregroundStyle(monitor.fuseStatus.isReady ? .green : .orange)
+            .help(monitor.fuseStatus.summary)
+
             Spacer()
             Picker(AppL10n.t(zh: "后端", en: "Backend"), selection: $monitor.selectedTransport) {
                 ForEach(FuseTTransport.allCases) { mode in
@@ -66,7 +81,7 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.menu)
-            .frame(width: 175)
+            .fixedSize(horizontal: true, vertical: false)
 
             Button {
                 monitor.refresh(userInitiated: true)
@@ -86,10 +101,11 @@ struct ContentView: View {
 
     private var fuseBackendBanner: some View {
         HStack(spacing: 12) {
-            Circle()
-                .fill(monitor.fuseStatus.isReady ? Color.green : Color.orange)
-                .frame(width: 10, height: 10)
-            Text(monitor.fuseStatus.summary)
+            Image(systemName: monitor.fuseStatus.isReady ? "puzzlepiece.extension" : "exclamationmark.triangle.fill")
+                .foregroundStyle(monitor.fuseStatus.isReady ? Color.secondary : Color.orange)
+            Text(monitor.fuseStatus.isReady
+                 ? AppL10n.t(zh: "使用 FSKit 后端需在「系统设置」中启用文件系统扩展。", en: "Using the FSKit backend requires enabling the File System Extension in System Settings.")
+                 : monitor.fuseStatus.summary)
                 .font(.callout)
                 .lineLimit(2)
             Spacer()

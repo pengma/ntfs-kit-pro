@@ -8,7 +8,7 @@ struct NTFSKitProtoApp: App {
         WindowGroup("NTFS Kit Pro") {
             ContentView(monitor: monitor)
         }
-        .defaultSize(width: 660, height: 480)
+        .defaultSize(width: 720, height: 480)
 
         Settings {
             AppSettingsView(monitor: monitor, showDoneButton: false)
