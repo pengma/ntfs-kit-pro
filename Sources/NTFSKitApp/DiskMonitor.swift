@@ -102,14 +102,14 @@ public final class DiskMonitor: ObservableObject {
         fuseTAppInstalled: false
     )
 
-    private static let transportStorageKey = "NTFSKitPro.DefaultTransport"
+    private static let transportStorageKey = "NTFSKitPro.DefaultTransport.v2"
 
     @Published public var selectedTransport: FuseTTransport = {
-        if let raw = UserDefaults.standard.string(forKey: "NTFSKitPro.DefaultTransport"),
+        if let raw = UserDefaults.standard.string(forKey: "NTFSKitPro.DefaultTransport.v2"),
            let saved = FuseTTransport(rawValue: raw) {
             return saved
         }
-        return .smb
+        return .nfs
     }() {
         didSet {
             guard oldValue != selectedTransport else { return }

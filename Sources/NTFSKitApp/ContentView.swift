@@ -7,7 +7,7 @@ struct ContentView: View {
         let _ = monitor.appLanguage
         VStack(alignment: .leading, spacing: 14) {
             headerSection
-            if !monitor.fuseStatus.isReady || monitor.selectedTransport == .fskit {
+            if !monitor.fuseStatus.isReady || monitor.selectedTransport == .fskit || monitor.selectedTransport == .smb {
                 fuseBackendBanner
             }
             volumeListSection
@@ -121,18 +121,26 @@ struct ContentView: View {
     }
 
     private var fuseBackendBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: monitor.fuseStatus.isReady ? "puzzlepiece.extension" : "exclamationmark.triangle.fill")
-                .foregroundStyle(monitor.fuseStatus.isReady ? Color.secondary : Color.orange)
-            Text(monitor.fuseStatus.isReady
-                 ? AppL10n.t(zh: "使用 FSKit 后端需在「系统设置」中启用文件系统扩展。", en: "Using the FSKit backend requires enabling the File System Extension in System Settings.")
-                 : monitor.fuseStatus.summary)
+        let isSMBWarning = monitor.fuseStatus.isReady && monitor.selectedTransport == .smb
+        return HStack(spacing: 12) {
+            Image(systemName: (!monitor.fuseStatus.isReady || isSMBWarning) ? "exclamationmark.triangle.fill" : "puzzlepiece.extension")
+                .foregroundStyle((!monitor.fuseStatus.isReady || isSMBWarning) ? Color.orange : Color.secondary)
+            Text(!monitor.fuseStatus.isReady
+                 ? monitor.fuseStatus.summary
+                 : (isSMBWarning
+                    ? AppL10n.t(zh: "注意：macOS 系统自带 smbfs 客户端在部分版本下写入可能触发内核重启，建议切换回 NFSv4（推荐 · 稳定）。", en: "Warning: Apple's smbfs client can trigger a kernel panic on some macOS versions during writes. Switching to NFSv4 is recommended.")
+                    : AppL10n.t(zh: "使用 FSKit 后端需在「系统设置」中启用文件系统扩展。", en: "Using the FSKit backend requires enabling the File System Extension in System Settings.")))
                 .font(.callout)
-                .lineLimit(2)
+                .lineLimit(3)
             Spacer()
             if !monitor.fuseStatus.isReady {
                 Button(AppL10n.t(zh: "复制一键安装命令", en: "Copy Setup Command")) {
                     monitor.copyInstallCommand()
+                }
+                .buttonStyle(.borderedProminent)
+            } else if isSMBWarning {
+                Button(AppL10n.t(zh: "切回 NFSv4", en: "Use NFSv4")) {
+                    monitor.selectedTransport = .nfs
                 }
                 .buttonStyle(.borderedProminent)
             } else if monitor.selectedTransport == .fskit {

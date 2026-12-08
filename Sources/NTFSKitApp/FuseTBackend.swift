@@ -1,17 +1,17 @@
 import Foundation
 
 public enum FuseTTransport: String, CaseIterable, Identifiable, Sendable {
-    case smb = "smb"
     case nfs = "nfs"
     case fskit = "fskit"
+    case smb = "smb"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .smb: return AppL10n.t(zh: "SMB（推荐 · 速度快）", en: "SMB (Recommended · Fast)")
-        case .nfs: return AppL10n.t(zh: "NFSv4（兼容）", en: "NFSv4 (Compatible)")
+        case .nfs: return AppL10n.t(zh: "NFSv4（推荐 · 稳定）", en: "NFSv4 (Recommended · Stable)")
         case .fskit: return "FUSE-T FSKit"
+        case .smb: return AppL10n.t(zh: "SMB（实验性 · 慎用）", en: "SMB (Experimental)")
         }
     }
 }
@@ -191,6 +191,35 @@ public enum FuseTBackend {
             }
         }
         return map
+    }
+
+    /// 精确查找持有指定挂载点的 ntfs-3g 进程 PID（绝不误杀其他 FUSE-T 应用进程）
+    private static func ntfs3gPIDs(forMountPoint mountPoint: String) -> [Int32] {
+        let res = runProcess("/bin/ps", arguments: ["-ax", "-o", "pid=,args="], timeoutSeconds: 5)
+        guard res.exitCode == 0 else { return [] }
+        var pids: [Int32] = []
+        for rawLine in res.stdout.split(separator: "\n") {
+            let trimmed = String(rawLine).trimmingCharacters(in: .whitespaces)
+            guard let spaceIdx = trimmed.firstIndex(where: { $0.isWhitespace }) else { continue }
+            let pidStr = String(trimmed[..<spaceIdx])
+            let args = String(trimmed[spaceIdx...]).trimmingCharacters(in: .whitespaces)
+            guard let pid = Int32(pidStr), pid > 1 else { continue }
+            guard args.hasPrefix("/usr/local/bin/ntfs-3g") || args.hasPrefix("/usr/local/sbin/ntfs-3g") || args.hasPrefix("/opt/homebrew/bin/ntfs-3g") || args.hasPrefix("ntfs-3g ") else {
+                continue
+            }
+            guard let volRange = args.range(of: "/Volumes/") else { continue }
+            let afterVol = args[volRange.lowerBound...]
+            let parsedMount: String
+            if let optRange = afterVol.range(of: " -o") {
+                parsedMount = String(afterVol[..<optRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            } else {
+                parsedMount = String(afterVol).trimmingCharacters(in: .whitespaces)
+            }
+            if parsedMount == mountPoint {
+                pids.append(pid)
+            }
+        }
+        return pids
     }
 
     /// 使用 `diskutil list -plist` 发现所有外接 NTFS 分区（包含当前未挂载的分区）
@@ -426,10 +455,36 @@ public enum FuseTBackend {
             )
         }
 
+        // 卸载前记录该挂载点对应的 ntfs-3g PID，卸载后确保该进程完全退出释放 /dev/disk*，
+        // 防止残留进程持有块设备在合盖休眠唤醒时触发 macOS IOMediaBSDClient 内核恐慌（CVE-2026-108982 同类隐患）。
+        let targetPIDs = ntfs3gPIDs(forMountPoint: mountPoint)
+        let pidList = targetPIDs.map(String.init).joined(separator: " ")
+        let cleanupProcBlock: String
+        if pidList.isEmpty {
+            cleanupProcBlock = ""
+        } else {
+            cleanupProcBlock = """
+            for pid in \(pidList); do
+                for _ in 1 2 3 4 5; do
+                    /bin/kill -0 "$pid" 2>/dev/null || break
+                    /bin/sleep 0.2
+                done
+                if /bin/kill -0 "$pid" 2>/dev/null; then
+                    /bin/kill -TERM "$pid" 2>/dev/null || true
+                    for _ in 1 2 3 4 5; do
+                        /bin/kill -0 "$pid" 2>/dev/null || break
+                        /bin/sleep 0.2
+                    done
+                fi
+            done
+            """
+        }
+
         // 卸载前先 sync 刷新连续读写产生的脏缓存，严禁使用 umount -f，并区分 umount 与 rmdir 结果
         let cmd = """
         /bin/sync
         if /sbin/umount \(shellQuote(mountPoint)); then
+            \(cleanupProcBlock)
             /bin/rmdir \(shellQuote(mountPoint)) >/dev/null 2>&1 || true
         else
             exit 1
