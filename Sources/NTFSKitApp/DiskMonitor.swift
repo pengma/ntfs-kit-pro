@@ -13,6 +13,7 @@ public struct NTFSVolumeInfo: Identifiable, Hashable, Sendable {
     public let isReadOnly: Bool
     public let isMounted: Bool
     public let isFuseTMount: Bool
+    public let isStale: Bool
     public let totalBytes: Int64
     public let freeBytes: Int64
     public let busProtocol: String
@@ -28,6 +29,7 @@ public struct NTFSVolumeInfo: Identifiable, Hashable, Sendable {
     }
 
     public var statusLabel: String {
+        if isStale { return AppL10n.t(zh: "已断开（未安全卸载）", en: "Disconnected (Unsafe Eject)") }
         if !isMounted { return AppL10n.t(zh: "未挂载", en: "Unmounted") }
         if isFuseTMount { return AppL10n.t(zh: "可读写（FUSE-T）", en: "Read/Write (FUSE-T)") }
         return isReadOnly
@@ -99,6 +101,7 @@ public final class DiskMonitor: ObservableObject {
         ntfs3gLinkedToFuseT: false,
         fuseTAppInstalled: false
     )
+
     private static let transportStorageKey = "NTFSKitPro.DefaultTransport"
 
     @Published public var selectedTransport: FuseTTransport = {
@@ -113,6 +116,7 @@ public final class DiskMonitor: ObservableObject {
             UserDefaults.standard.set(selectedTransport.rawValue, forKey: Self.transportStorageKey)
         }
     }
+
     @Published public var appLanguage: AppLanguage = AppL10n.currentLanguage {
         didSet {
             guard oldValue != appLanguage else { return }
@@ -133,6 +137,7 @@ public final class DiskMonitor: ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var debounceTask: Task<Void, Never>?
     private var lastReportedScanError: String?
+    private var reportedStaleMounts = Set<String>()
 
     /// 记录本次会话中通过 FUSE-T 挂载的 mountPath -> bsdName 映射
     private var mountedFuseTBSDMap: [String: String] = [:]
@@ -148,10 +153,20 @@ public final class DiskMonitor: ObservableObject {
     }
 
     /// 统一错误弹窗入口：主窗口可见时使用 SwiftUI Alert，仅菜单栏模式下自动弹出原生 NSAlert，确保用户绝不遗漏任何错误
-    public func presentError(title: String, message: String, suggestion: String? = nil) {
+    public func presentError(
+        title: String,
+        message: String,
+        suggestion: String? = nil,
+        staleMountPointToCleanup: String? = nil
+    ) {
         let resolvedSuggestion = suggestion ?? FuseTBackend.recoverySuggestion(for: message)
         let lower = message.lowercased()
-        let needsFDA = lower.contains("operation not permitted") || lower.contains("permission denied") || lower.contains("full disk access") || lower.contains("完全磁盘访问")
+        let needsFDA = staleMountPointToCleanup == nil && (
+            lower.contains("operation not permitted")
+                || lower.contains("permission denied")
+                || lower.contains("full disk access")
+                || lower.contains("完全磁盘访问")
+        )
         lastActionMessage = "\(title)：\(message)"
 
         let hasVisibleWindow = NSApp.windows.contains { win in
@@ -162,7 +177,8 @@ public final class DiskMonitor: ObservableObject {
                 title: title,
                 message: message,
                 suggestion: resolvedSuggestion,
-                offerFullDiskAccessSettings: needsFDA
+                offerFullDiskAccessSettings: needsFDA,
+                staleMountPointToCleanup: staleMountPointToCleanup
             )
         } else {
             NSApp.activate(ignoringOtherApps: true)
@@ -174,7 +190,13 @@ public final class DiskMonitor: ObservableObject {
             } else {
                 alert.informativeText = message
             }
-            if needsFDA {
+            if let stalePath = staleMountPointToCleanup {
+                alert.addButton(withTitle: AppL10n.t(zh: "立即清理残留挂载", en: "Clean Up Now"))
+                alert.addButton(withTitle: AppL10n.t(zh: "稍后", en: "Later"))
+                if alert.runModal() == .alertFirstButtonReturn {
+                    cleanupStaleMount(mountPoint: stalePath)
+                }
+            } else if needsFDA {
                 alert.addButton(withTitle: AppL10n.t(zh: "打开完全磁盘访问权限", en: "Open Full Disk Access"))
                 alert.addButton(withTitle: AppL10n.t(zh: "取消", en: "Cancel"))
                 if alert.runModal() == .alertFirstButtonReturn {
@@ -210,7 +232,7 @@ public final class DiskMonitor: ObservableObject {
         }
     }
 
-    /// 在后台线程综合扫描外接 NTFS 卷，捕获所有磁盘读取错误并弹窗提示
+    /// 在后台线程综合扫描外接 NTFS 卷，检测热拔僵尸挂载与磁盘读取错误并弹窗提示
     public func scanDisks(userInitiated: Bool = false) {
         let knownMap = mountedFuseTBSDMap
         scanTask?.cancel()
@@ -220,7 +242,27 @@ public final class DiskMonitor: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 self.volumes = outcome.volumes
-                if let firstError = outcome.errors.first {
+
+                let currentStalePaths = Set(outcome.volumes.filter(\.isStale).compactMap { $0.mountPath?.path })
+                self.reportedStaleMounts.formIntersection(currentStalePaths)
+
+                if let newlyStale = outcome.volumes.first(where: {
+                    $0.isStale && ($0.mountPath.map { !self.reportedStaleMounts.contains($0.path) } ?? false)
+                }), let stalePath = newlyStale.mountPath?.path {
+                    self.reportedStaleMounts.insert(stalePath)
+                    self.presentError(
+                        title: AppL10n.t(zh: "检测到硬盘未安全卸载", en: "Drive Unplugged Without Safe Unmount"),
+                        message: AppL10n.t(
+                            zh: "「\(newlyStale.volumeName)」(\(stalePath)) 似乎在未点击「安全卸载」的情况下被直接拔出，系统仍残留失效的挂载点。",
+                            en: "\"\(newlyStale.volumeName)\" (\(stalePath)) appears to have been unplugged without clicking Safe Unmount, leaving a stale mount point."
+                        ),
+                        suggestion: AppL10n.t(
+                            zh: "建议立即清理残留挂载点。下次拔盘前请先点击「安全卸载」；若后续在 Windows 上提示检查磁盘，请允许执行 chkdsk 修复。",
+                            en: "Clean up the stale mount point now. Always click Safe Unmount before unplugging; if Windows prompts to scan the drive later, allow chkdsk to repair it."
+                        ),
+                        staleMountPointToCleanup: stalePath
+                    )
+                } else if let firstError = outcome.errors.first {
                     let combined = outcome.errors.joined(separator: "\n")
                     if userInitiated || self.lastReportedScanError != combined {
                         self.lastReportedScanError = combined
@@ -258,7 +300,7 @@ public final class DiskMonitor: ObservableObject {
         var errors: [String] = []
         let fm = FileManager.default
 
-        // 1. 检测 FUSE-T 挂载的读写 NTFS 卷（结合 ps 真实进程表反查对应 /dev/disk*，跨 App 重启不丢映射）
+        // 1. 检测 FUSE-T 挂载的读写 NTFS 卷（结合 ps 真实进程表反查对应 /dev/disk*，并检测热拔僵尸挂载）
         let liveNtfs3gMap = FuseTBackend.activeNtfs3gMountMap()
         var mergedBSDMap = knownFuseTBSDMap
         for (mp, bsd) in liveNtfs3gMap {
@@ -270,26 +312,30 @@ public final class DiskMonitor: ObservableObject {
             let activeFuseMounts = try FuseTBackend.detectActiveFuseTMounts()
             for mount in activeFuseMounts {
                 let url = URL(fileURLWithPath: mount.mountPoint)
-                var values: URLResourceValues?
-                do {
-                    values = try url.resourceValues(forKeys: Set(keys))
-                    _ = try fm.contentsOfDirectory(atPath: mount.mountPoint)
-                } catch {
-                    errors.append(
-                        AppL10n.t(
-                            zh: "无法读取已挂载的卷「\(mount.volumeName)」(\(mount.mountPoint))：\(error.localizedDescription)",
-                            en: "Unable to read mounted volume \"\(mount.volumeName)\" (\(mount.mountPoint)): \(error.localizedDescription)"
-                        )
-                    )
-                }
-
                 let knownBSD = mergedBSDMap[mount.mountPoint]
+                let deviceMissing = knownBSD.map { !fm.fileExists(atPath: "/dev/\($0)") } ?? false
+
+                var values: URLResourceValues?
+                var directoryReadable = false
+                if !deviceMissing {
+                    do {
+                        values = try url.resourceValues(forKeys: Set(keys))
+                        _ = try fm.contentsOfDirectory(atPath: mount.mountPoint)
+                        directoryReadable = true
+                    } catch {
+                        directoryReadable = false
+                    }
+                }
+                let isStale = deviceMissing || !directoryReadable
+
                 let id = mount.mountPoint
                 let resolvedName = values?.volumeName ?? mount.volumeName
                 let totalBytes = Int64(values?.volumeTotalCapacity ?? 0)
                 seenMountPaths.insert(mount.mountPoint)
                 if let knownBSD { seenBSDs.insert(knownBSD) }
-                activeFuseSignatures.append((name: resolvedName, totalBytes: totalBytes))
+                if !isStale {
+                    activeFuseSignatures.append((name: resolvedName, totalBytes: totalBytes))
+                }
 
                 byID[id] = NTFSVolumeInfo(
                     id: id,
@@ -297,9 +343,10 @@ public final class DiskMonitor: ObservableObject {
                     volumeName: resolvedName,
                     mountPath: url,
                     filesystemType: mount.backendType,
-                    isReadOnly: false,
+                    isReadOnly: isStale,
                     isMounted: true,
                     isFuseTMount: true,
+                    isStale: isStale,
                     totalBytes: totalBytes,
                     freeBytes: Int64(values?.volumeAvailableCapacity ?? 0),
                     busProtocol: AppL10n.t(zh: "FUSE-T 用户态", en: "FUSE-T User-Space")
@@ -365,6 +412,7 @@ public final class DiskMonitor: ObservableObject {
                     isReadOnly: values.volumeIsReadOnly ?? true,
                     isMounted: true,
                     isFuseTMount: false,
+                    isStale: false,
                     totalBytes: Int64(values.volumeTotalCapacity ?? 0),
                     freeBytes: Int64(values.volumeAvailableCapacity ?? 0),
                     busProtocol: bus
@@ -378,7 +426,6 @@ public final class DiskMonitor: ObservableObject {
             for part in diskutilParts {
                 if seenBSDs.contains(part.bsdName) { continue }
                 if let mp = part.mountPoint, seenMountPaths.contains(mp) { continue }
-                // 兜底去重：如果某个 FUSE-T 已挂载卷与当前未挂载分区名称相同且总容量误差在 1% 以内，说明是同一分区
                 let isDuplicateOfFuseMount = activeFuseSignatures.contains { sig in
                     let nameMatches = sig.name.caseInsensitiveCompare(part.volumeName) == .orderedSame
                     let sizeClose = sig.totalBytes > 0 && part.sizeBytes > 0
@@ -396,6 +443,7 @@ public final class DiskMonitor: ObservableObject {
                     isReadOnly: true,
                     isMounted: part.mountPoint != nil,
                     isFuseTMount: false,
+                    isStale: false,
                     totalBytes: part.sizeBytes,
                     freeBytes: 0,
                     busProtocol: AppL10n.t(zh: "外部存储", en: "External")
@@ -572,6 +620,52 @@ public final class DiskMonitor: ObservableObject {
         }
     }
 
+    /// 清理热拔后残留的失效挂载点
+    public func cleanupStaleMount(_ volume: NTFSVolumeInfo) {
+        guard let path = volume.mountPath?.path else { return }
+        cleanupStaleMount(mountPoint: path, bsdName: volume.bsdName, volumeName: volume.volumeName)
+    }
+
+    public func cleanupStaleMount(mountPoint: String, bsdName: String? = nil, volumeName: String? = nil) {
+        guard !isBusy else { return }
+        isBusy = true
+        let resolvedBSD = bsdName ?? mountedFuseTBSDMap[mountPoint]
+        let displayName = volumeName ?? URL(fileURLWithPath: mountPoint).lastPathComponent
+        lastActionMessage = AppL10n.t(
+            zh: "正在清理残留挂载点「\(displayName)」…",
+            en: "Cleaning up stale mount point \"\(displayName)\"…"
+        )
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try FuseTBackend.cleanupStaleFuseTMount(mountPoint: mountPoint, bsdName: resolvedBSD)
+                await MainActor.run {
+                    self?.mountedFuseTBSDMap.removeValue(forKey: mountPoint)
+                    self?.reportedStaleMounts.remove(mountPoint)
+                    self?.isBusy = false
+                    self?.lastActionMessage = AppL10n.t(
+                        zh: "已清理残留挂载点：\(mountPoint)",
+                        en: "Cleaned up stale mount point: \(mountPoint)"
+                    )
+                    self?.scanDisks(userInitiated: false)
+                }
+            } catch FuseTError.userCanceled {
+                await MainActor.run {
+                    self?.isBusy = false
+                    self?.lastActionMessage = FuseTError.userCanceled.localizedDescription
+                }
+            } catch {
+                await MainActor.run {
+                    self?.isBusy = false
+                    self?.presentError(
+                        title: AppL10n.t(zh: "清理残留挂载失败", en: "Stale Mount Cleanup Failed"),
+                        message: error.localizedDescription
+                    )
+                    self?.scanDisks(userInitiated: false)
+                }
+            }
+        }
+    }
+
     public func openFileSystemExtensionsSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
             NSWorkspace.shared.open(url)
@@ -705,7 +799,6 @@ public final class DiskMonitor: ObservableObject {
                 let fm = FileManager.default
                 let destDir = dstURL.deletingLastPathComponent()
 
-                // 0. 校验源文件可读性与目标目录可写性
                 guard fm.isReadableFile(atPath: srcURL.path) else {
                     throw NSError(
                         domain: "NTFSKitPro.Copy",
@@ -731,7 +824,6 @@ public final class DiskMonitor: ObservableObject {
                     )
                 }
 
-                // 1. 写入前检查目标卷剩余空间（预留 64 MB 供 NTFS MFT/日志元数据，避免写满导致文件系统异常）
                 let requiredBytes = Self.calculateItemSize(at: srcURL, using: fm)
                 let safetyMargin: Int64 = 64 * 1024 * 1024
                 if let avail = Self.availableVolumeCapacity(at: destDir),
@@ -753,14 +845,11 @@ public final class DiskMonitor: ObservableObject {
 
                 let finalDst = Self.nonConflictingDestination(for: dstURL, using: fm)
 
-                // 2. 原子化暂存写入：先写入同卷临时文件/目录，fsync/sync 落盘并校验大小后再重命名，
-                //    若中途中断或出错仅清理临时项，绝不在目标位置留下半截损坏文件。
                 let tempURL = destDir.appendingPathComponent(".ntfskit_tmp_\(UUID().uuidString)")
                 do {
                     try fm.copyItem(at: srcURL, to: tempURL)
                     Self.flushCopiedItemToDisk(at: tempURL)
 
-                    // 对普通文件做落盘后大小一致性校验，防止异常断连导致静默截断
                     let srcVals = try? srcURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
                     if srcVals?.isRegularFile == true && srcVals?.isSymbolicLink != true,
                        let expectedSize = srcVals?.fileSize {

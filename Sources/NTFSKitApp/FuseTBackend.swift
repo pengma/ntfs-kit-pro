@@ -464,6 +464,61 @@ public enum FuseTBackend {
         }
     }
 
+    /// 清理热拔后残留的僵尸 FUSE-T 挂载点：仅在确认底层物理设备已断开或挂载点已失效时允许强制脱离，绝不对正常在线硬盘使用强制卸载
+    public static func cleanupStaleFuseTMount(mountPoint: String, bsdName: String?) throws {
+        guard isSafeVolumesMountPoint(mountPoint) else {
+            throw FuseTError.invalidPath(
+                AppL10n.t(
+                    zh: "拒绝清理非 /Volumes 下的路径：\(mountPoint)",
+                    en: "Refused to clean up path outside /Volumes: \(mountPoint)"
+                )
+            )
+        }
+
+        let fm = FileManager.default
+        let deviceStillExists: Bool
+        if let bsd = bsdName, !bsd.isEmpty {
+            let safeBSD = sanitizeBSDName(bsd)
+            deviceStillExists = !safeBSD.isEmpty && fm.fileExists(atPath: "/dev/\(safeBSD)")
+        } else {
+            deviceStillExists = false
+        }
+        let mountStillReadable = (try? fm.contentsOfDirectory(atPath: mountPoint)) != nil
+
+        // 安全防线：若底层设备仍在线且目录正常可读，拒绝强制清理，要求走正常 Safe Unmount
+        if deviceStillExists && mountStillReadable {
+            throw FuseTError.commandFailed(
+                AppL10n.t(
+                    zh: "检测到该硬盘仍正常连接中，请使用「安全卸载」而非强制清理。",
+                    en: "This drive is still connected and readable. Please use Safe Unmount instead of stale cleanup."
+                )
+            )
+        }
+
+        // 先尝试正常 umount，若已死锁再针对该僵尸挂载点执行 diskutil unmount force / umount -f，并清理空目录
+        let cmd = """
+        if ! /sbin/umount \(shellQuote(mountPoint)) >/dev/null 2>&1; then
+            /usr/sbin/diskutil unmount force \(shellQuote(mountPoint)) >/dev/null 2>&1 || /sbin/umount -f \(shellQuote(mountPoint)) || exit 1
+        fi
+        /bin/rmdir \(shellQuote(mountPoint)) >/dev/null 2>&1 || true
+        """
+        let res = runWithAdminPrivileges(cmd)
+        guard res.exitCode == 0 else {
+            let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isUserCanceledAppleScriptError(errText) {
+                throw FuseTError.userCanceled
+            }
+            throw FuseTError.commandFailed(
+                errText.isEmpty
+                    ? AppL10n.t(
+                        zh: "清理残留挂载点失败，请关闭访达窗口后重试，或重启 Mac 自动释放。",
+                        en: "Failed to clean up stale mount point. Close any Finder windows and try again, or restart your Mac."
+                    )
+                    : errText
+            )
+        }
+    }
+
     /// 根据底层错误信息提供中英文操作建议
     public static func recoverySuggestion(for errorMessage: String) -> String? {
         let lower = errorMessage.lowercased()

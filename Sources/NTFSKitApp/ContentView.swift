@@ -41,6 +41,16 @@ struct ContentView: View {
             } else {
                 fullMessage = alertItem.message
             }
+            if let stalePath = alertItem.staleMountPointToCleanup {
+                return Alert(
+                    title: Text(alertItem.title),
+                    message: Text(fullMessage),
+                    primaryButton: .destructive(Text(AppL10n.t(zh: "立即清理残留挂载", en: "Clean Up Now"))) {
+                        monitor.cleanupStaleMount(mountPoint: stalePath)
+                    },
+                    secondaryButton: .cancel(Text(AppL10n.t(zh: "稍后", en: "Later")))
+                )
+            }
             if alertItem.offerFullDiskAccessSettings {
                 return Alert(
                     title: Text(alertItem.title),
@@ -228,7 +238,7 @@ struct AppSettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 400)
+        .frame(width: 420)
     }
 }
 
@@ -238,11 +248,12 @@ private struct VolumeCardView: View {
 
     var body: some View {
         let _ = monitor.appLanguage
+        let badgeColor: Color = volume.isStale ? .red : (volume.isReadOnly ? .orange : .green)
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Image(systemName: "externaldrive.fill")
+                Image(systemName: volume.isStale ? "externaldrive.badge.exclamationmark" : "externaldrive.fill")
                     .font(.title2)
-                    .foregroundStyle(volume.isReadOnly ? .orange : .green)
+                    .foregroundStyle(badgeColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(volume.volumeName)
                         .font(.headline)
@@ -256,13 +267,20 @@ private struct VolumeCardView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(
-                        (volume.isReadOnly ? Color.orange : Color.green).opacity(0.16),
+                        badgeColor.opacity(0.16),
                         in: Capsule()
                     )
-                    .foregroundStyle(volume.isReadOnly ? .orange : .green)
+                    .foregroundStyle(badgeColor)
             }
 
-            if volume.totalBytes > 0 {
+            if volume.isStale {
+                Text(AppL10n.t(
+                    zh: "检测到硬盘未安全卸载即被拔出，请清理残留挂载点后再重新插入使用。",
+                    en: "Drive was unplugged without Safe Unmount. Clean up the stale mount point before reconnecting."
+                ))
+                .font(.caption)
+                .foregroundStyle(.red)
+            } else if volume.totalBytes > 0 {
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: volume.usedFraction)
                     HStack {
@@ -282,37 +300,47 @@ private struct VolumeCardView: View {
             }
 
             HStack(spacing: 8) {
-                if volume.isReadOnly || !volume.isMounted {
-                    Button(AppL10n.t(zh: "挂载为可读写", en: "Mount Read/Write")) {
-                        monitor.mountReadWrite(volume)
+                if volume.isStale {
+                    Button(AppL10n.t(zh: "清理残留挂载", en: "Clean Up Stale Mount")) {
+                        monitor.cleanupStaleMount(volume)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(monitor.isBusy || !monitor.fuseStatus.isReady || volume.bsdName == nil)
-                }
-
-                if volume.isMounted {
-                    Button(AppL10n.t(zh: "在访达中打开", en: "Open in Finder")) {
-                        monitor.openInFinder(volume)
-                    }
-                    Button(AppL10n.t(zh: "拷入 Mac…", en: "Copy to Mac…")) {
-                        monitor.copyFileFromVolumeToMac(volume)
-                    }
+                    .tint(.red)
                     .disabled(monitor.isBusy)
-                    Button(AppL10n.t(zh: "写入硬盘…", en: "Write to Drive…")) {
-                        monitor.copyFileFromMacToVolume(volume)
+                    Spacer()
+                } else {
+                    if volume.isReadOnly || !volume.isMounted {
+                        Button(AppL10n.t(zh: "挂载为可读写", en: "Mount Read/Write")) {
+                            monitor.mountReadWrite(volume)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(monitor.isBusy || !monitor.fuseStatus.isReady || volume.bsdName == nil)
                     }
-                    .disabled(volume.isReadOnly || monitor.isBusy)
-                }
 
-                Spacer()
-
-                if volume.isMounted {
-                    Button(volume.isFuseTMount
-                           ? AppL10n.t(zh: "安全卸载", en: "Safe Unmount")
-                           : AppL10n.t(zh: "安全推出", en: "Eject")) {
-                        monitor.eject(volume)
+                    if volume.isMounted {
+                        Button(AppL10n.t(zh: "在访达中打开", en: "Open in Finder")) {
+                            monitor.openInFinder(volume)
+                        }
+                        Button(AppL10n.t(zh: "拷入 Mac…", en: "Copy to Mac…")) {
+                            monitor.copyFileFromVolumeToMac(volume)
+                        }
+                        .disabled(monitor.isBusy)
+                        Button(AppL10n.t(zh: "写入硬盘…", en: "Write to Drive…")) {
+                            monitor.copyFileFromMacToVolume(volume)
+                        }
+                        .disabled(volume.isReadOnly || monitor.isBusy)
                     }
-                    .disabled(monitor.isBusy)
+
+                    Spacer()
+
+                    if volume.isMounted {
+                        Button(volume.isFuseTMount
+                               ? AppL10n.t(zh: "安全卸载", en: "Safe Unmount")
+                               : AppL10n.t(zh: "安全推出", en: "Eject")) {
+                            monitor.eject(volume)
+                        }
+                        .disabled(monitor.isBusy)
+                    }
                 }
             }
             .buttonStyle(.bordered)
@@ -321,7 +349,7 @@ private struct VolumeCardView: View {
         .background(.background, in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(.separator, lineWidth: 1)
+                .stroke(volume.isStale ? Color.red.opacity(0.4) : Color.secondary.opacity(0.25), lineWidth: 1)
         )
     }
 }

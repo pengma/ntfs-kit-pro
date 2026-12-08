@@ -31,25 +31,32 @@ struct NTFSKitProtoApp: App {
             } else {
                 ForEach(monitor.volumes) { vol in
                     Menu("\(vol.volumeName) (\(vol.statusLabel))") {
-                        if vol.isReadOnly || !vol.isMounted {
-                            Button(AppL10n.t(zh: "挂载为可读写 (FUSE-T)", en: "Mount Read/Write (FUSE-T)")) {
-                                monitor.mountReadWrite(vol)
-                            }
-                            .disabled(monitor.isBusy || !monitor.fuseStatus.isReady || vol.bsdName == nil)
-                        }
-                        if vol.isMounted {
-                            Button(AppL10n.t(zh: "在访达中打开", en: "Open in Finder")) { monitor.openInFinder(vol) }
-                            Button(AppL10n.t(zh: "拷入 Mac…", en: "Copy to Mac…")) { monitor.copyFileFromVolumeToMac(vol) }
-                                .disabled(monitor.isBusy)
-                            Button(AppL10n.t(zh: "写入硬盘…", en: "Write to Drive…")) { monitor.copyFileFromMacToVolume(vol) }
-                                .disabled(monitor.isBusy || vol.isReadOnly)
-                            Divider()
-                            Button(vol.isFuseTMount
-                                   ? AppL10n.t(zh: "安全卸载", en: "Safe Unmount")
-                                   : AppL10n.t(zh: "安全推出", en: "Eject")) {
-                                monitor.eject(vol)
+                        if vol.isStale {
+                            Button(AppL10n.t(zh: "清理残留挂载", en: "Clean Up Stale Mount")) {
+                                monitor.cleanupStaleMount(vol)
                             }
                             .disabled(monitor.isBusy)
+                        } else {
+                            if vol.isReadOnly || !vol.isMounted {
+                                Button(AppL10n.t(zh: "挂载为可读写 (FUSE-T)", en: "Mount Read/Write (FUSE-T)")) {
+                                    monitor.mountReadWrite(vol)
+                                }
+                                .disabled(monitor.isBusy || !monitor.fuseStatus.isReady || vol.bsdName == nil)
+                            }
+                            if vol.isMounted {
+                                Button(AppL10n.t(zh: "在访达中打开", en: "Open in Finder")) { monitor.openInFinder(vol) }
+                                Button(AppL10n.t(zh: "拷入 Mac…", en: "Copy to Mac…")) { monitor.copyFileFromVolumeToMac(vol) }
+                                    .disabled(monitor.isBusy)
+                                Button(AppL10n.t(zh: "写入硬盘…", en: "Write to Drive…")) { monitor.copyFileFromMacToVolume(vol) }
+                                    .disabled(monitor.isBusy || vol.isReadOnly)
+                                Divider()
+                                Button(vol.isFuseTMount
+                                       ? AppL10n.t(zh: "安全卸载", en: "Safe Unmount")
+                                       : AppL10n.t(zh: "安全推出", en: "Eject")) {
+                                    monitor.eject(vol)
+                                }
+                                .disabled(monitor.isBusy)
+                            }
                         }
                     }
                 }

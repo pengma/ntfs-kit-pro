@@ -61,16 +61,19 @@ public struct AppErrorAlert: Identifiable, Equatable, Sendable {
     public let message: String
     public let suggestion: String?
     public let offerFullDiskAccessSettings: Bool
+    public let staleMountPointToCleanup: String?
 
     public init(
         title: String,
         message: String,
         suggestion: String? = nil,
-        offerFullDiskAccessSettings: Bool = false
+        offerFullDiskAccessSettings: Bool = false,
+        staleMountPointToCleanup: String? = nil
     ) {
         self.title = title
         self.message = message
         self.suggestion = suggestion
         self.offerFullDiskAccessSettings = offerFullDiskAccessSettings
+        self.staleMountPointToCleanup = staleMountPointToCleanup
     }
 }
