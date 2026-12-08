@@ -1,6 +1,6 @@
-# NTFS Kit Pro — macOS 27 外接 NTFS 硬盘读写工具
+# NTFS Kit Pro for macOS - NTFS 硬盘读写工具
 
-在 macOS 27（Apple Silicon）上识别并双向读写 Windows NTFS 格式外接硬盘的轻量级 SwiftUI 工具（含顶部菜单栏图标）。
+在 macOS（Apple Silicon）上识别并双向读写 Windows NTFS 格式外接硬盘的轻量级 SwiftUI 工具（含顶部菜单栏图标）。
 
 - **无需降低系统安全性 / 无需关闭 SIP**，无需安装内核扩展（KEXT）
 - **无需付费 Apple Developer 账号**，基于用户态 **FUSE-T + `ntfs-3g`** 实现稳定读写
