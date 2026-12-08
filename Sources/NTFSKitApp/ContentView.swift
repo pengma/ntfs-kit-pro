@@ -30,7 +30,7 @@ struct ContentView: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 700, minHeight: 450)
+        .frame(minWidth: 780, minHeight: 460)
         .sheet(isPresented: $monitor.isSettingsPresented) {
             AppSettingsView(monitor: monitor, showDoneButton: true)
         }
@@ -344,6 +344,19 @@ private struct VolumeCardView: View {
                             monitor.copyFileFromMacToVolume(volume)
                         }
                         .disabled(volume.isReadOnly || monitor.isBusy)
+                    }
+
+                    if monitor.fuseStatus.hasFastDirectWrite && volume.bsdName != nil {
+                        Button {
+                            monitor.fastDirectWriteToVolume(volume)
+                        } label: {
+                            Label(AppL10n.t(zh: "高速直传…", en: "Fast Write…"), systemImage: "bolt.fill")
+                        }
+                        .disabled(monitor.isBusy)
+                        .help(AppL10n.t(
+                            zh: "绕过访达与 NFSv4，通过 ntfscp 直写硬盘根目录（大文件速度更快；传输期间会短暂卸载并自动恢复挂载）",
+                            en: "Bypasses Finder and NFSv4 via ntfscp for faster large-file writes (temporarily unmounts and remounts automatically)"
+                        ))
                     }
 
                     Spacer()

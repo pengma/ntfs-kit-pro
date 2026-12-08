@@ -690,6 +690,106 @@ public final class DiskMonitor: ObservableObject {
         )
     }
 
+    /// 高速直传模式：绕过访达与 FUSE-T/NFSv4，先安全卸载再通过 ntfscp 直写原始分区，完成后自动恢复挂载
+    public func fastDirectWriteToVolume(_ volume: NTFSVolumeInfo) {
+        guard !isBusy else { return }
+        guard let bsdName = volume.bsdName else {
+            presentError(
+                title: AppL10n.t(zh: "无法启动高速直传", en: "Cannot Start Fast Direct Write"),
+                message: AppL10n.t(
+                    zh: "未能获取「\(volume.volumeName)」的块设备名称（/dev/disk*），请刷新后重试。",
+                    en: "Could not determine the block device name (/dev/disk*) for \"\(volume.volumeName)\". Please refresh and try again."
+                )
+            )
+            return
+        }
+        guard fuseStatus.hasFastDirectWrite else {
+            presentError(
+                title: AppL10n.t(zh: "未检测到 ntfscp", en: "ntfscp Not Found"),
+                message: AppL10n.t(
+                    zh: "未检测到 ntfscp 工具，请先运行一键安装脚本安装 FUSE-T + ntfs-3g 套件。",
+                    en: "ntfscp was not found. Please run the one-click setup script first."
+                )
+            )
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = AppL10n.t(
+            zh: "选择要高速直传写入「\(volume.volumeName)」的文件",
+            en: "Choose Files for Fast Direct Write to \"\(volume.volumeName)\""
+        )
+        panel.message = AppL10n.t(
+            zh: "将绕过访达与 NFSv4 直写硬盘根目录（支持多选大文件；传输期间会短暂卸载硬盘，完成后自动恢复挂载）。",
+            en: "Bypasses Finder and NFSv4 to write directly to the drive root (multiple files supported; drive temporarily unmounts and remounts automatically)."
+        )
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let selectedURLs = panel.urls
+        let volName = volume.volumeName
+        let currentMP = volume.mountPath?.path
+        let wasFuse = volume.isFuseTMount
+        let transport = selectedTransport
+
+        isBusy = true
+        lastActionMessage = AppL10n.t(
+            zh: "正在高速直传写入 \(selectedURLs.count) 个文件到「\(volName)」…（传输期间请勿拔出硬盘）",
+            en: "Fast direct writing \(selectedURLs.count) file(s) to \"\(volName)\"… (Do not unplug the drive)"
+        )
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let result = try FuseTBackend.fastDirectWrite(
+                    bsdName: bsdName,
+                    volumeName: volName,
+                    sourceFiles: selectedURLs,
+                    currentMountPath: currentMP,
+                    wasFuseTMount: wasFuse,
+                    remountTransport: transport
+                )
+                let sizeStr = ByteCountFormatter.string(fromByteCount: result.totalBytes, countStyle: .file)
+                let secStr = String(format: "%.1f", result.elapsedSeconds)
+                let mbPerSec = (Double(result.totalBytes) / (1024.0 * 1024.0)) / result.elapsedSeconds
+                let speedStr = mbPerSec >= 1.0
+                    ? String(format: "%.1f MB/s", mbPerSec)
+                    : String(format: "%.0f KB/s", (Double(result.totalBytes) / 1024.0) / result.elapsedSeconds)
+
+                await MainActor.run {
+                    if let remountURL = result.remountedURL {
+                        self?.mountedFuseTBSDMap[remountURL.path] = bsdName
+                    }
+                    self?.isBusy = false
+                    var summary = AppL10n.t(
+                        zh: "高速直传完成：\(result.fileCount) 个文件（\(sizeStr)），耗时 \(secStr) 秒，平均 \(speedStr)",
+                        en: "Fast direct write complete: \(result.fileCount) file(s) (\(sizeStr)) in \(secStr)s (\(speedStr) avg)"
+                    )
+                    if let warn = result.remountWarning {
+                        summary += " · \(warn)"
+                    }
+                    self?.lastActionMessage = summary
+                    self?.scanDisks(userInitiated: false)
+                }
+            } catch FuseTError.userCanceled {
+                await MainActor.run {
+                    self?.isBusy = false
+                    self?.lastActionMessage = FuseTError.userCanceled.localizedDescription
+                }
+            } catch {
+                await MainActor.run {
+                    self?.isBusy = false
+                    self?.presentError(
+                        title: AppL10n.t(zh: "高速直传写入失败", en: "Fast Direct Write Failed"),
+                        message: error.localizedDescription
+                    )
+                    self?.scanDisks(userInitiated: false)
+                }
+            }
+        }
+    }
+
     /// 异步将 Mac 本地文件写入到目标 NTFS 卷，防止大文件拷贝阻塞主线程或误删源文件
     public func copyFileFromMacToVolume(_ volume: NTFSVolumeInfo) {
         guard !isBusy else { return }

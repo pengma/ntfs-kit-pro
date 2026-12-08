@@ -8,7 +8,7 @@ struct NTFSKitProtoApp: App {
         WindowGroup("NTFS Kit Pro") {
             ContentView(monitor: monitor)
         }
-        .defaultSize(width: 720, height: 480)
+        .defaultSize(width: 800, height: 480)
 
         Settings {
             AppSettingsView(monitor: monitor, showDoneButton: false)
@@ -42,6 +42,12 @@ struct NTFSKitProtoApp: App {
                                     monitor.mountReadWrite(vol)
                                 }
                                 .disabled(monitor.isBusy || !monitor.fuseStatus.isReady || vol.bsdName == nil)
+                            }
+                            if monitor.fuseStatus.hasFastDirectWrite && vol.bsdName != nil {
+                                Button(AppL10n.t(zh: "高速直传写入…", en: "Fast Direct Write…")) {
+                                    monitor.fastDirectWriteToVolume(vol)
+                                }
+                                .disabled(monitor.isBusy)
                             }
                             if vol.isMounted {
                                 Button(AppL10n.t(zh: "在访达中打开", en: "Open in Finder")) { monitor.openInFinder(vol) }
