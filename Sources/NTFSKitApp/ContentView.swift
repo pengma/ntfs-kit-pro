@@ -227,9 +227,16 @@ struct AppSettingsView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            if showDoneButton {
-                HStack {
-                    Spacer()
+            HStack {
+                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
+                Text(AppL10n.t(
+                    zh: "版本 \(version) · 开发者 Mark Ma",
+                    en: "Version \(version) · Developer: Mark Ma"
+                ))
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                Spacer()
+                if showDoneButton {
                     Button(AppL10n.t(zh: "完成", en: "Done")) {
                         dismiss()
                     }

@@ -19,10 +19,10 @@
 
 ## 方式一：通过 DMG 直接安装（推荐，无需源码）
 
-如果你收到的是打包好的 **`NTFSKitPro-0.1.0.dmg`**：
+如果你收到的是打包好的 **`NTFSKitPro-1.0.1.dmg`**：
 
 ### 第 1 步：拖入「应用程序」文件夹
-双击打开 `NTFSKitPro-0.1.0.dmg`，在弹出的安装界面中将 **`NTFS Kit Pro.app`** 拖入右侧的 **`Applications`** 文件夹。
+双击打开 `NTFSKitPro-1.0.1.dmg`，在弹出的安装界面中将 **`NTFS Kit Pro.app`** 拖入右侧的 **`Applications`** 文件夹。
 
 ### 第 2 步：解除系统未公证拦截（首次打开前执行一次）
 由于未使用付费 Apple 开发者账号公证，首次打开前请打开 **终端（Terminal）** 执行（注意路径带空格，需保留双引号）：
@@ -86,7 +86,7 @@ make test
 # 编译并启动（无特定证书时可传 SIGN_IDENTITY=- 使用临时签名）
 make run
 
-# 打包带定制安装界面的 DMG（输出在 build/NTFSKitPro-0.1.0.dmg）
+# 打包带定制安装界面的 DMG（输出在 build/NTFSKitPro-1.0.1.dmg）
 make dmg
 
 # （可选）将自定义 1024x1024 图标转换为 Assets/AppIcon.icns

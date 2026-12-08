@@ -1,6 +1,6 @@
 APP_NAME       := NTFS Kit Pro
 DMG_NAME       := NTFSKitPro
-APP_VERSION    ?= 0.1.0
+APP_VERSION    ?= 1.0.1
 BUNDLE_ID      ?= com.local.ntfskitpro
 FSKIT_ID       := $(BUNDLE_ID).fskit
 SIGN_IDENTITY  ?= NtfsIdentify Dev
