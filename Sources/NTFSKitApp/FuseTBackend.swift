@@ -166,12 +166,16 @@ public enum FuseTBackend {
         guard res.exitCode == 0 else { return [:] }
         var map: [String: String] = [:]
         for rawLine in res.stdout.split(separator: "\n") {
-            let line = String(rawLine)
-            guard line.contains("ntfs-3g"), let devRange = line.range(of: "/dev/disk") else { continue }
-            // 提取 /dev/diskXsY
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            // 仅匹配真正执行的 ntfs-3g 进程，排除 grep / sh -c 等外层命令
+            guard line.hasPrefix("/usr/local/bin/ntfs-3g") || line.hasPrefix("/usr/local/sbin/ntfs-3g") || line.hasPrefix("/opt/homebrew/bin/ntfs-3g") || line.hasPrefix("ntfs-3g ") else {
+                continue
+            }
+            guard let devRange = line.range(of: "/dev/disk") ?? line.range(of: "/dev/rdisk") else { continue }
+            // 提取 /dev/diskXsY（规范化 rdisk -> disk）
             let afterDev = line[devRange.lowerBound...]
-            let devToken = afterDev.prefix { !$0.isWhitespace }
-            let bsd = sanitizeBSDName(String(devToken))
+            let devToken = String(afterDev.prefix { !$0.isWhitespace }).replacingOccurrences(of: "/dev/rdisk", with: "/dev/disk")
+            let bsd = sanitizeBSDName(devToken)
             guard !bsd.isEmpty else { continue }
             // 提取 /Volumes/... 挂载点（到 " -o" 或行尾为止，支持挂载名含空格）
             guard let volRange = line.range(of: "/Volumes/") else { continue }
@@ -293,25 +297,30 @@ public enum FuseTBackend {
             )
         }
 
+        let devPath = "/dev/\(safeBSD)"
         let safeVolName = sanitizeVolumeName(volumeName.isEmpty ? safeBSD : volumeName)
-        let mountPath = chooseAvailableMountPoint(baseName: safeVolName)
+        let mountPath = chooseAvailableMountPoint(baseName: safeVolName, forDevice: devPath)
         guard isSafeVolumesMountPoint(mountPath) else {
             throw FuseTError.invalidPath(
                 AppL10n.t(zh: "不安全的挂载路径：\(mountPath)", en: "Unsafe mount path: \(mountPath)")
             )
         }
-        let devPath = "/dev/\(safeBSD)"
 
         // 构建安全的管理员提权命令：
         // 1) 绝不使用强制卸载（umount -f）或危险选项（remove_hiberfile / force）；
-        // 2) 移除与 FUSE-T SMB 冲突的 noappledouble/auto_xattr（避免访达写入报 -1407），保留 windows_names 保护 NTFS 目录项。
+        // 2) 移除与 FUSE-T SMB 冲突的 noappledouble/auto_xattr（避免访达写入报 -1407），保留 windows_names 保护 NTFS 目录项；
+        // 3) 若 ntfs-3g 挂载失败，自动清理刚创建的空挂载目录，防止 /Volumes 残留垃圾空文件夹。
         let mountOpts = "volname=\(safeVolName),windows_names,backend=\(transport.rawValue)"
         let scriptCommand = """
         if /sbin/mount | /usr/bin/grep -Fq \(shellQuote(devPath + " on ")); then
             /usr/sbin/diskutil unmount \(shellQuote(devPath)) || exit 1
         fi
         /bin/mkdir -p \(shellQuote(mountPath)) || exit 1
-        \(shellQuote(ntfs3gPath)) \(shellQuote(devPath)) \(shellQuote(mountPath)) -o \(shellQuote(mountOpts))
+        if ! \(shellQuote(ntfs3gPath)) \(shellQuote(devPath)) \(shellQuote(mountPath)) -o \(shellQuote(mountOpts)); then
+            rc=$?
+            /bin/rmdir \(shellQuote(mountPath)) >/dev/null 2>&1 || true
+            exit $rc
+        fi
         """
 
         let result = runWithAdminPrivileges(scriptCommand)
@@ -510,10 +519,15 @@ public enum FuseTBackend {
         return !remainder.isEmpty && !remainder.contains("/") && remainder != "." && remainder != ".."
     }
 
-    private static func chooseAvailableMountPoint(baseName: String) -> String {
+    private static func chooseAvailableMountPoint(baseName: String, forDevice devPath: String) -> String {
         let fm = FileManager.default
         let primary = "/Volumes/\(baseName)"
         if !fm.fileExists(atPath: primary) {
+            return primary
+        }
+        // 若 primary 正是由当前即将卸载的同一个 devPath 占用（如 macOS 默认只读挂载），卸载后会被释放，可直接复用原路径
+        let mountTable = runProcess("/sbin/mount", arguments: [], timeoutSeconds: 5).stdout
+        if mountTable.contains("\(devPath) on \(primary) (") {
             return primary
         }
         // 如果目录存在但为空，可复用

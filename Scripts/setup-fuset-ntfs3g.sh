@@ -15,6 +15,7 @@ fi
 
 echo "[1/4] 安装 FUSE-T（无内核扩展，无需降低系统安全性）..."
 sudo mkdir -p /usr/local/include /usr/local/lib /usr/local/bin
+brew tap macos-fuse-t/homebrew-cask
 brew install --cask fuse-t || brew upgrade --cask fuse-t || true
 
 echo ""

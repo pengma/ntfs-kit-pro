@@ -92,6 +92,7 @@ struct ContentView: View {
             }
             .pickerStyle(.menu)
             .fixedSize(horizontal: true, vertical: false)
+            .disabled(monitor.isBusy)
 
             Button {
                 monitor.refresh(userInitiated: true)
@@ -195,9 +196,23 @@ struct AppSettingsView: View {
             }
             .formStyle(.grouped)
 
+            HStack {
+                Text(AppL10n.t(
+                    zh: "首次读写 NTFS 需授予「完全磁盘访问权限」",
+                    en: "Full Disk Access is required for NTFS read/write"
+                ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Spacer()
+                Button(AppL10n.t(zh: "打开权限设置", en: "Open Settings")) {
+                    monitor.openFullDiskAccessSettings()
+                }
+                .controlSize(.small)
+            }
+
             Text(AppL10n.t(
-                zh: "默认跟随 macOS 系统语言（支持简体中文与英文），切换后立即生效。",
-                en: "Follows macOS system language by default (Chinese & English). Changes take effect immediately."
+                zh: "默认跟随 macOS 系统语言（支持简体中文与英文），语言与后端选择会自动保存。",
+                en: "Follows macOS system language by default (Chinese & English). Preferences are saved automatically."
             ))
             .font(.caption)
             .foregroundStyle(.secondary)

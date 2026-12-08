@@ -99,7 +99,20 @@ public final class DiskMonitor: ObservableObject {
         ntfs3gLinkedToFuseT: false,
         fuseTAppInstalled: false
     )
-    @Published public var selectedTransport: FuseTTransport = .smb
+    private static let transportStorageKey = "NTFSKitPro.DefaultTransport"
+
+    @Published public var selectedTransport: FuseTTransport = {
+        if let raw = UserDefaults.standard.string(forKey: "NTFSKitPro.DefaultTransport"),
+           let saved = FuseTTransport(rawValue: raw) {
+            return saved
+        }
+        return .smb
+    }() {
+        didSet {
+            guard oldValue != selectedTransport else { return }
+            UserDefaults.standard.set(selectedTransport.rawValue, forKey: Self.transportStorageKey)
+        }
+    }
     @Published public var appLanguage: AppLanguage = AppL10n.currentLanguage {
         didSet {
             guard oldValue != appLanguage else { return }
@@ -529,18 +542,33 @@ public final class DiskMonitor: ObservableObject {
             return
         }
 
-        do {
-            try NSWorkspace.shared.unmountAndEjectDevice(at: url)
-            lastActionMessage = AppL10n.t(
-                zh: "已安全推出 \(volume.volumeName)",
-                en: "Safely ejected \(volume.volumeName)"
-            )
-            scanDisks(userInitiated: false)
-        } catch {
-            presentError(
-                title: AppL10n.t(zh: "推出硬盘失败", en: "Eject Failed"),
-                message: error.localizedDescription
-            )
+        isBusy = true
+        let volName = volume.volumeName
+        lastActionMessage = AppL10n.t(
+            zh: "正在安全推出「\(volName)」…",
+            en: "Safely ejecting \"\(volName)\"…"
+        )
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try NSWorkspace.shared.unmountAndEjectDevice(at: url)
+                await MainActor.run {
+                    self?.isBusy = false
+                    self?.lastActionMessage = AppL10n.t(
+                        zh: "已安全推出 \(volName)",
+                        en: "Safely ejected \(volName)"
+                    )
+                    self?.scanDisks(userInitiated: false)
+                }
+            } catch {
+                await MainActor.run {
+                    self?.isBusy = false
+                    self?.presentError(
+                        title: AppL10n.t(zh: "推出硬盘失败", en: "Eject Failed"),
+                        message: error.localizedDescription
+                    )
+                    self?.scanDisks(userInitiated: false)
+                }
+            }
         }
     }
 
